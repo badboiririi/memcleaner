@@ -1,0 +1,32 @@
+# MemCleaner — Windows Memory Cleaner and Monitor
+
+[简体中文](README.zh.md)
+
+MemCleaner is a lightweight, open-source tray utility for Windows 11 x64. It shows physical memory usage and per-process memory use, with manual and automatic cleanup. It uses Rust and native Win32 controls.
+
+## Use MemCleaner
+
+- Open `memfree.exe` and approve the Windows administrator prompt. Click the tray icon to reopen the panel. Search the process list by name or PID.
+- Choose **Clean memory** in the panel or tray menu to run a cleanup and see the change in available memory.
+- Under **Settings**, you can change **Language**, enable **Auto cleanup**, or start MemCleaner when you sign in. Auto cleanup is off by default. When enabled with the defaults, it checks every 15 minutes and runs at 90% memory usage.
+- To end a process, choose **End**, then verify its name and PID. Save any open work in that application before confirming.
+- Closing the panel keeps MemCleaner in the tray. Choose **Exit** from the tray menu to quit.
+
+Cleanup trims the Windows file cache and process working sets. Windows can load those pages again when applications need them, so the effect varies with workload. [Windows memory counters](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-performance_information)
+
+## Build
+
+Install Rust and Visual Studio Build Tools with the **Desktop development with C++** workload, including the MSVC x64 toolchain and Windows SDK. [Rust installation](https://rust-lang.org/tools/install/) · [MSVC Build Tools](https://learn.microsoft.com/en-us/cpp/build/building-on-the-command-line)
+
+```powershell
+rustup toolchain install stable-x86_64-pc-windows-msvc
+cargo +stable-x86_64-pc-windows-msvc build --release --locked
+```
+
+The executable is at `target\release\memfree.exe`. Add `--tray` to launch the tray without opening the panel. If you move the EXE and use start-at-sign-in, run it from the new location and save that setting again.
+
+## Contact and license
+
+Open **Help → About** to find the version, source repository, and a link to email the author. You can also contact [Sumuzh3](mailto:sumuzh3@gmail.com).
+
+Distributed under the [MIT License](LICENSE).

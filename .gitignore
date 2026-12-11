@@ -1,0 +1,8 @@
+/target
+*.db-shm
+*.db-wal
+artifacts
+artifacts/**/_agent/
+artifacts/**/history/
+artifacts/**/.artifact*
+artifacts/**/.sharing.json
