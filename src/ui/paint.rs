@@ -3,21 +3,23 @@ use crate::config::tr;
 use crate::model::PressureLevel;
 use std::mem::size_of;
 use std::ptr::null_mut;
-use windows_sys::Win32::Foundation::{COLORREF, RECT};
+use windows_sys::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     COLOR_3DLIGHT, COLOR_BTNFACE, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
-    COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreatePen, DC_BRUSH, DC_PEN, DT_CENTER,
+    COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreatePen, DC_BRUSH, DC_PEN, DT_CALCRECT, DT_CENTER,
     DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawFocusRect, DrawTextW, Ellipse,
-    FillRect, GetStockObject, GetSysColor, GetSysColorBrush, HDC, HFONT, HOLLOW_BRUSH, LineTo,
-    MoveToEx, PS_SOLID, RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetDCBrushColor,
+    FillRect, GetDC, GetStockObject, GetSysColor, GetSysColorBrush, HDC, HFONT, HOLLOW_BRUSH, LineTo,
+    MoveToEx, PS_SOLID, ReleaseDC, RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetDCBrushColor,
     SetDCPenColor, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_HOTLIGHT, ODS_NOFOCUSRECT, ODS_SELECTED,
+    DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_GRAYED, ODS_HOTLIGHT, ODS_NOFOCUSRECT, ODS_SELECTED,
 };
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
 use windows_sys::core::{PCWSTR, w};
+
+const MENU_INSET: i32 = 14;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ButtonFace {
@@ -157,20 +159,35 @@ pub(super) fn button(item: &DRAWITEMSTRUCT, face: ButtonFace, dpi: u32, font: HF
     }
 }
 
+pub(super) fn menu_item_width(hwnd: HWND, label: PCWSTR, dpi: u32, font: HFONT) -> u32 {
+    let mut bounds = RECT::default();
+    unsafe {
+        let dc = GetDC(hwnd);
+        if !dc.is_null() {
+            let previous_font = SelectObject(dc, font);
+            DrawTextW(dc, label, -1, &mut bounds, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(dc, previous_font);
+            ReleaseDC(hwnd, dc);
+        }
+    }
+    scale(94, dpi).max(bounds.right + 2 * scale(MENU_INSET, dpi)) as u32
+}
+
 pub(super) fn menu_item(item: &DRAWITEMSTRUCT, label: PCWSTR, dpi: u32, font: HFONT) {
     let dc = item.hDC;
     let mut rect = item.rcItem;
     unsafe {
         let saved = SaveDC(dc);
-        if item.itemState & (ODS_SELECTED | ODS_HOTLIGHT) != 0 {
+        let disabled = item.itemState & (ODS_DISABLED | ODS_GRAYED) != 0;
+        if !disabled && item.itemState & (ODS_SELECTED | ODS_HOTLIGHT) != 0 {
             fill_highlight(dc, &rect);
         } else {
             FillRect(dc, &rect, GetSysColorBrush(COLOR_WINDOW));
         }
         SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
-        rect.left += scale(14, dpi);
+        SetTextColor(dc, GetSysColor(if disabled { COLOR_GRAYTEXT } else { COLOR_WINDOWTEXT }));
+        rect.left += scale(MENU_INSET, dpi);
         DrawTextW(dc, label, -1, &mut rect, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         RestoreDC(dc, saved);
     }

@@ -19,7 +19,7 @@ Cleanup trims the Windows file cache and process working sets. Windows can load 
 
 ## Privacy
 
-The first time you open the panel, MemCleaner asks whether to share install statistics. The choice defaults to Decline. If you allow it, MemCleaner sends one random ID for your Windows user profile to Cloudflare and counts it once across restarts and updates. The ID is the only field stored by the statistics service. Cloudflare processes connection information such as IP addresses when serving requests.
+The first time you open the panel, MemCleaner asks whether to share usage statistics. The choice defaults to Decline. If you allow it, MemCleaner sends one random ID for your Windows user profile to Cloudflare and counts it once across restarts and updates. The ID is the only field stored by the statistics service. Cloudflare processes connection information such as IP addresses when serving requests.
 
 You can turn off sharing in **Settings** to stop future reporting. **Check for updates** contacts Cloudflare separately when you choose it. To ask about your data, contact [Sumuzh3](mailto:sumuzh3@gmail.com).
 

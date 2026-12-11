@@ -38,6 +38,11 @@ impl Language {
         if CHINESE_UI.load(Ordering::Relaxed) { Self::Chinese } else { Self::English }
     }
 
+    pub fn set_current(self) -> bool {
+        let chinese = self == Self::Chinese;
+        CHINESE_UI.swap(chinese, Ordering::Relaxed) != chinese
+    }
+
     pub fn reload() -> bool {
         let mut code = [0u16; 3];
         let mut bytes = size_of::<[u16; 3]>() as u32;
@@ -47,12 +52,12 @@ impl Language {
                 null_mut(), code.as_mut_ptr().cast(), &mut bytes,
             )
         };
-        let chinese = match (status, code) {
-            (ERROR_SUCCESS, CHINESE_CODE) => true,
-            (ERROR_SUCCESS, ENGLISH_CODE) => false,
-            _ => (unsafe { GetUserDefaultUILanguage() } & PRIMARY_LANGUAGE_MASK) == CHINESE_PRIMARY_LANGUAGE,
-        };
-        CHINESE_UI.swap(chinese, Ordering::Relaxed) != chinese
+        match (status, code) {
+            (ERROR_SUCCESS, CHINESE_CODE) => Self::Chinese,
+            (ERROR_SUCCESS, ENGLISH_CODE) => Self::English,
+            _ if (unsafe { GetUserDefaultUILanguage() } & PRIMARY_LANGUAGE_MASK) == CHINESE_PRIMARY_LANGUAGE => Self::Chinese,
+            _ => Self::English,
+        }.set_current()
     }
 
     pub fn save(self) -> io::Result<()> {

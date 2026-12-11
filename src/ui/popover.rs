@@ -1,3 +1,4 @@
+use super::about::show_about;
 use super::paint::{self, ButtonFace};
 use super::row_actions::{
     ACTION_COLUMN, ROW_ACTION_ID, RowActions, forward_button_messages, whole_rows_height,
@@ -16,7 +17,7 @@ use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc::Sender};
 use windows_sys::Win32::Foundation::{
-    ERROR_SUCCESS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, S_OK,
+    ERROR_SUCCESS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
     SetLastError, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
@@ -34,26 +35,24 @@ use windows_sys::Win32::UI::Controls::{
     LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVM_SETUNICODEFORMAT, LVN_ENDSCROLL, LVN_GETDISPINFOW,
     LVNI_SELECTED, LVS_EX_FULLROWSELECT, LVS_NOSORTHEADER, LVS_OWNERDATA, LVS_REPORT,
     LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL,
-    LVSIL_SMALL, MEASUREITEMSTRUCT, NMHDR, NMLVDISPINFOW, ODT_MENU, TASKDIALOG_BUTTON, TASKDIALOGCONFIG,
-    TDF_ALLOW_DIALOG_CANCELLATION, TDF_ENABLE_HYPERLINKS, TDN_HYPERLINK_CLICKED,
-    TaskDialogIndirect, WC_LISTVIEWW, WM_MOUSELEAVE,
+    LVSIL_SMALL, MEASUREITEMSTRUCT, NMHDR, NMLVDISPINFOW, ODT_MENU, WC_LISTVIEWW, WM_MOUSELEAVE,
 };
 use windows_sys::Win32::UI::HiDpi::{GetSystemMetricsForDpi, SystemParametersInfoForDpi};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_RETURN,
 };
 use windows_sys::Win32::UI::Shell::{
-    DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW,
+    DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BN_CLICKED, BS_OWNERDRAW, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyMenu, DestroyWindow, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL,
     GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, IDCANCEL, IDOK, KillTimer,
-    MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OKCANCEL, MENUINFO,
+    MB_DEFBUTTON2, MB_ICONERROR, MB_ICONWARNING, MB_OKCANCEL, MENUINFO,
     MF_GRAYED, MF_OWNERDRAW, MF_STRING, MIM_STYLE, MNS_NOCHECK, MSG,
     MessageBoxW, MoveWindow, NONCLIENTMETRICSW,
-    PostMessageW, PostQuitMessage, SM_CXVSCROLL, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOWNORMAL, SW_SHOWNA,
+    PostMessageW, PostQuitMessage, SM_CXVSCROLL, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOWNA,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetMenuInfo, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTALIGN, TrackPopupMenu, WM_APP, WM_COMMAND,
@@ -74,11 +73,11 @@ const TITLE_BUTTON_GAP: i32 = 4;
 const PANEL_MARGIN: i32 = 14;
 const ABOUT_MENU_ID: usize = 1;
 const UPDATE_MENU_ID: usize = 2;
-const PROJECT_URL: &str = env!("CARGO_PKG_REPOSITORY");
-const CONTACT_EMAIL: &str = "sumuzh3@gmail.com";
+const UPDATING_MENU_ID: usize = 3;
 pub(super) const SNAPSHOT_READY: u32 = WM_APP + 1;
 const UPDATE_ROW_ACTIONS: u32 = WM_APP + 2;
 const TITLE_HOVER: u32 = WM_APP + 3;
+pub(super) const LANGUAGE_CHANGED: u32 = WM_APP + 5;
 const UNPIN_CLEAN_TIMER: usize = 1;
 const UNPIN_CLEAN_DELAY_MS: u32 = 250;
 
@@ -93,6 +92,7 @@ enum CleanPin {
 pub(super) struct Popover {
     commands: Sender<PanelCommand>,
     snapshots: Arc<Mutex<Option<RuntimeSnapshot>>>,
+    last_snapshot: RefCell<Option<RuntimeSnapshot>>,
     hwnd: Cell<HWND>,
     controls: Cell<Option<Controls>>,
     rows: RefCell<Rows>,
@@ -123,6 +123,7 @@ impl Popover {
         Self {
             commands,
             snapshots: Arc::new(Mutex::new(None)),
+            last_snapshot: RefCell::new(None),
             hwnd: Cell::new(null_mut()),
             controls: Cell::new(None),
             rows: RefCell::new(Rows {
@@ -161,9 +162,9 @@ impl Popover {
             return;
         }
         let Some(allowed) = confirm(
-            self.hwnd(), tr(w!("Share install statistics?"), w!("允许统计启动实例吗？")),
-            tr(w!("If you allow, MemCleaner sends one random ID to Cloudflare to count first launches. You can change your choice in Settings."),
-                w!("同意后，MemCleaner 会向 Cloudflare 发送一次随机编号，用于统计首次启动。你可以随时在设置中修改选择。")),
+            self.hwnd(), tr(w!("Share usage statistics?"), w!("愿意参与使用统计吗？")),
+            tr(w!("We want to know how many people have used MemCleaner. You can turn this off anytime in Settings."),
+                w!("我们想了解有多少人用过 MemCleaner。你可以随时在设置中关闭统计。")),
             tr(w!("Allow"), w!("允许")), tr(w!("Decline"), w!("拒绝")),
         ) else { return };
         if telemetry::set_consent(allowed).is_ok() {
@@ -246,23 +247,8 @@ impl Popover {
 
     fn apply_snapshot(&self, controls: Controls, snapshot: &RuntimeSnapshot, live: bool) {
         let dashboard = &snapshot.dashboard;
-        let system = &dashboard.system;
-        let (summary, percent) = if dashboard.system_sample_ok {
-            let percent = system.physical_used_pct();
-            let memory = tr("Memory", "内存");
-            let used = tr("Used", "已用");
-            (
-                format!(
-                    "{memory} {percent}%\r\n{used} {} / {}",
-                    format_bytes(system.physical_used_bytes()),
-                    format_bytes(system.physical_total_bytes),
-                ),
-                percent,
-            )
-        } else {
-            (tr("Memory data unavailable", "内存采集不可用").to_owned(), 0)
-        };
-        set_text(controls.summary, &summary);
+        let has_feedback = controls.set_snapshot_text(snapshot);
+        let percent = if dashboard.system_sample_ok { dashboard.system.physical_used_pct() } else { 0 };
         if self.meter_percent.replace(percent) != percent && live {
             let meter = self.meter_bounds.get();
             unsafe { InvalidateRect(self.hwnd(), &meter, 0) };
@@ -271,21 +257,12 @@ impl Popover {
         self.cleaning.set(snapshot.cleaning);
         self.sync_clean_pin(snapshot);
         unsafe {
-            let label = if snapshot.cleaning {
-                tr(w!("Cleaning…"), w!("清理中…"))
-            } else {
-                tr(w!("Clean memory"), w!("系统清理"))
-            };
-            SetWindowTextW(controls.clean, label);
             if snapshot.cleaning && GetFocus() == controls.clean {
                 SetFocus(self.hwnd());
             }
             EnableWindow(controls.clean, (!snapshot.cleaning) as i32);
         }
 
-        let feedback = snapshot.feedback.as_ref().map(Feedback::text).unwrap_or("");
-        set_text(controls.feedback, feedback);
-        let has_feedback = !feedback.is_empty();
         if self.has_feedback.replace(has_feedback) != has_feedback {
             let show = if has_feedback { SW_SHOWNA } else { SW_HIDE };
             unsafe {
@@ -307,6 +284,7 @@ impl Popover {
         } else {
             self.update_footer(controls, live);
         }
+        *self.last_snapshot.borrow_mut() = Some(snapshot.clone());
     }
 
     fn pin_for_clean(&self, next: CleanPin) {
@@ -562,10 +540,6 @@ impl Popover {
             } else if source == controls.settings {
                 match show_settings(self.hwnd()) {
                     Ok(true) => {
-                        if Language::reload() {
-                            controls.relabel();
-                            self.layout(controls, true);
-                        }
                         let _ = self.commands.send(PanelCommand::ReloadSettings);
                     }
                     Ok(false) => {}
@@ -601,26 +575,28 @@ impl Popover {
             dwStyle: MNS_NOCHECK,
             ..MENUINFO::default()
         };
-        let (caption, caption_len) = about_caption();
-        let menu_text = MSAAMENUINFO {
-            dwMSAASignature: MSAA_MENU_SIG as u32,
-            cchWText: caption_len,
-            pszWText: caption.cast_mut(),
-        };
+        let update_id = if self.updates.pending() { UPDATING_MENU_ID } else { UPDATE_MENU_ID };
+        let items = [update_id, ABOUT_MENU_ID];
+        let labels = items.map(|id| {
+            let (caption, caption_len) = help_menu_caption(id).expect("help menu item");
+            MSAAMENUINFO {
+                dwMSAASignature: MSAA_MENU_SIG as u32,
+                cchWText: caption_len,
+                pszWText: caption.cast_mut(),
+            }
+        });
+        let owner_draw = !paint::high_contrast();
         unsafe {
             SetMenuInfo(menu, &menu_info);
-            let added = !paint::high_contrast()
-                && AppendMenuW(menu, MF_OWNERDRAW, ABOUT_MENU_ID, (&raw const menu_text).cast()) != 0;
-            if !added && AppendMenuW(menu, MF_STRING, ABOUT_MENU_ID, caption) == 0 {
-                DestroyMenu(menu);
-                return;
+            for (id, label) in items.into_iter().zip(&labels) {
+                let flags = if id == UPDATING_MENU_ID { MF_GRAYED } else { 0 };
+                let added = owner_draw
+                    && AppendMenuW(menu, flags | MF_OWNERDRAW, id, (&raw const *label).cast()) != 0;
+                if !added && AppendMenuW(menu, flags | MF_STRING, id, label.pszWText) == 0 {
+                    DestroyMenu(menu);
+                    return;
+                }
             }
-            let (flags, update_caption) = if self.updates.pending() {
-                (MF_STRING | MF_GRAYED, tr(w!("Updating…"), w!("正在处理更新…")))
-            } else {
-                (MF_STRING, tr(w!("Check for updates"), w!("检查更新")))
-            };
-            AppendMenuW(menu, flags, UPDATE_MENU_ID, update_caption);
             self.help_menu_open.set(true);
             InvalidateRect(button, null(), 0);
             let selection = TrackPopupMenu(
@@ -952,6 +928,14 @@ pub(super) unsafe extern "system" fn window_proc(
         match message {
             SNAPSHOT_READY => panel.refresh_pending(),
             UPDATE_READY => panel.updates.show_result(hwnd),
+            LANGUAGE_CHANGED => {
+                controls.relabel();
+                if let Some(snapshot) = panel.last_snapshot.borrow().as_ref() {
+                    controls.set_snapshot_text(snapshot);
+                }
+                panel.update_footer(controls, true);
+                panel.layout(controls, true);
+            }
             UPDATE_ROW_ACTIONS => panel.update_actions(controls),
             TITLE_HOVER => {
                 let button = lparam as HWND;
@@ -981,17 +965,21 @@ pub(super) unsafe extern "system" fn window_proc(
             WM_COMMAND => panel.command(controls, wparam, lparam as HWND),
             WM_MEASUREITEM if lparam != 0 => {
                 let item = unsafe { &mut *(lparam as *mut MEASUREITEMSTRUCT) };
-                if item.CtlType == ODT_MENU && item.itemID == ABOUT_MENU_ID as u32 {
+                if item.CtlType == ODT_MENU
+                    && let Some((caption, _)) = help_menu_caption(item.itemID as usize)
+                {
                     let dpi = panel.dpi.get();
-                    item.itemWidth = scale(94, dpi) as u32;
+                    item.itemWidth = paint::menu_item_width(hwnd, caption, dpi, panel.body_font());
                     item.itemHeight = scale(20, dpi).max(panel.text_height.get() + scale(4, dpi)) as u32;
                     return 1;
                 }
             }
             WM_DRAWITEM if lparam != 0 => {
                 let item = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
-                if item.CtlType == ODT_MENU && item.itemID == ABOUT_MENU_ID as u32 {
-                    paint::menu_item(item, about_caption().0, panel.dpi.get(), panel.body_font());
+                if item.CtlType == ODT_MENU
+                    && let Some((caption, _)) = help_menu_caption(item.itemID as usize)
+                {
+                    paint::menu_item(item, caption, panel.dpi.get(), panel.body_font());
                     return 1;
                 }
                 if panel.draw_button(controls, item) {
@@ -1158,20 +1146,50 @@ impl Controls {
         unsafe {
             SendMessageW(controls.list, LVM_SETUNICODEFORMAT, 1, 0);
             SendMessageW(controls.list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT as LPARAM);
-            for (index, fmt) in [LVCFMT_LEFT, LVCFMT_RIGHT, LVCFMT_CENTER].into_iter().enumerate()
-            {
-                let column = LVCOLUMNW {
-                    mask: LVCF_FMT,
-                    fmt,
-                    ..LVCOLUMNW::default()
-                };
-                if SendMessageW(controls.list, LVM_INSERTCOLUMNW, index, &column as *const _ as LPARAM) == -1 {
+            for (index, column) in Self::columns().into_iter().enumerate() {
+                if SendMessageW(controls.list, LVM_INSERTCOLUMNW, index, &raw const column as LPARAM) == -1 {
                     return Err(io::Error::other("Could not create process list columns"));
                 }
             }
         }
         controls.relabel();
         Ok(controls)
+    }
+
+    fn columns() -> [LVCOLUMNW; 3] {
+        let titles = tr(
+            [w!("Process"), w!("Memory"), w!("Action")],
+            [w!("进程名"), w!("占用"), w!("操作")],
+        );
+        let formats = [LVCFMT_LEFT, LVCFMT_RIGHT, LVCFMT_CENTER];
+        std::array::from_fn(|index| LVCOLUMNW {
+            mask: LVCF_FMT | LVCF_TEXT,
+            fmt: formats[index],
+            pszText: titles[index].cast_mut(),
+            ..LVCOLUMNW::default()
+        })
+    }
+
+    fn set_snapshot_text(self, snapshot: &RuntimeSnapshot) -> bool {
+        let system = &snapshot.dashboard.system;
+        let summary = if snapshot.dashboard.system_sample_ok {
+            let memory = tr("Memory", "内存");
+            let used = tr("Used", "已用");
+            format!("{memory} {}%\r\n{used} {} / {}", system.physical_used_pct(),
+                format_bytes(system.physical_used_bytes()), format_bytes(system.physical_total_bytes))
+        } else {
+            tr("Memory data unavailable", "内存采集不可用").to_owned()
+        };
+        set_text(self.summary, &summary);
+        let clean = if snapshot.cleaning {
+            tr(w!("Cleaning…"), w!("清理中…"))
+        } else {
+            tr(w!("Clean memory"), w!("系统清理"))
+        };
+        unsafe { SetWindowTextW(self.clean, clean) };
+        let feedback = snapshot.feedback.as_ref().map(Feedback::text).unwrap_or("");
+        set_text(self.feedback, feedback);
+        !feedback.is_empty()
     }
 
     fn relabel(self) {
@@ -1185,18 +1203,9 @@ impl Controls {
             ] {
                 SetWindowTextW(control, label);
             }
-            let placeholder = tr(w!("Process name or PID"), w!("进程名或 PID"));
+            let placeholder = tr(w!("Search processes"), w!("搜索进程"));
             SendMessageW(self.search, EM_SETCUEBANNER, 1, placeholder as LPARAM);
-            let columns = tr(
-                [w!("Process"), w!("Memory"), w!("Action")],
-                [w!("进程名"), w!("内存占用"), w!("操作")],
-            );
-            for (index, label) in columns.into_iter().enumerate() {
-                let column = LVCOLUMNW {
-                    mask: LVCF_TEXT,
-                    pszText: label.cast_mut(),
-                    ..LVCOLUMNW::default()
-                };
+            for (index, column) in Self::columns().into_iter().enumerate() {
                 SendMessageW(self.list, LVM_SETCOLUMNW, index, &raw const column as LPARAM);
             }
         }
@@ -1243,56 +1252,13 @@ pub(super) fn to_wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
-fn about_caption() -> (PCWSTR, u32) {
-    tr((w!("About"), 5), (w!("关于"), 2))
-}
-
-fn show_about(owner: HWND) {
-    let version = concat!("MemCleaner ", env!("CARGO_PKG_VERSION"));
-    let title = tr(w!("About MemCleaner"), w!("关于 MemCleaner"));
-    let heading = to_wide(version);
-    let author = tr("Powered by", "作者");
-    let source = tr("Source on GitHub", "GitHub 源码");
-    let content = to_wide(&format!(
-        "{author} <a href=\"contact\">Sumuzh3</a> ({CONTACT_EMAIL})\n<a href=\"github\">{source}</a>"
-    ));
-    let close = TASKDIALOG_BUTTON { nButtonID: IDCANCEL, pszButtonText: tr(w!("Close"), w!("关闭")) };
-    let dialog = TASKDIALOGCONFIG {
-        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: owner,
-        dwFlags: TDF_ENABLE_HYPERLINKS | TDF_ALLOW_DIALOG_CANCELLATION,
-        pszWindowTitle: title,
-        pszMainInstruction: heading.as_ptr(),
-        pszContent: content.as_ptr(),
-        cButtons: 1,
-        pButtons: &raw const close,
-        pfCallback: Some(about_link_clicked),
-        ..TASKDIALOGCONFIG::default()
-    };
-    if unsafe { TaskDialogIndirect(&dialog, null_mut(), null_mut(), null_mut()) } < 0 {
-        let fallback = to_wide(&format!(
-            "{version}\r\n\r\n{author} Sumuzh3 ({CONTACT_EMAIL})\r\n{PROJECT_URL}"
-        ));
-        unsafe { MessageBoxW(owner, fallback.as_ptr(), title, MB_ICONINFORMATION) };
+fn help_menu_caption(id: usize) -> Option<(PCWSTR, u32)> {
+    match id {
+        ABOUT_MENU_ID => Some(tr((w!("About"), 5), (w!("关于"), 2))),
+        UPDATE_MENU_ID => Some(tr((w!("Check for updates"), 17), (w!("检查更新"), 4))),
+        UPDATING_MENU_ID => Some(tr((w!("Updating…"), 9), (w!("正在处理更新…"), 7))),
+        _ => None,
     }
-}
-
-unsafe extern "system" fn about_link_clicked(
-    hwnd: HWND, message: u32, _wparam: WPARAM, lparam: LPARAM, _data: isize,
-) -> i32 {
-    if message != TDN_HYPERLINK_CLICKED as u32 || lparam == 0 {
-        return S_OK;
-    }
-    let target = match unsafe { *(lparam as PCWSTR) } {
-        key if key == u16::from(b'g') => to_wide(PROJECT_URL),
-        key if key == u16::from(b'c') => to_wide(&format!("mailto:{CONTACT_EMAIL}")),
-        _ => return S_OK,
-    };
-    let result = unsafe { ShellExecuteW(hwnd, w!("open"), target.as_ptr(), null(), null(), SW_SHOWNORMAL) };
-    if result as isize <= 32 {
-        unsafe { MessageBoxW(hwnd, target.as_ptr(), tr(w!("Could not open link"), w!("无法打开链接")), MB_ICONERROR) };
-    }
-    S_OK
 }
 
 fn set_text(hwnd: HWND, text: &str) {

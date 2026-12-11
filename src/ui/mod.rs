@@ -1,3 +1,5 @@
+mod about;
+mod dialog;
 mod paint;
 mod popover;
 mod row_actions;
@@ -22,7 +24,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Controls::{
-    ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+    ICC_LINK_CLASS, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
     TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDF_ALLOW_DIALOG_CANCELLATION, TaskDialogIndirect,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -159,7 +161,7 @@ fn confirm(owner: HWND, heading: PCWSTR, content: PCWSTR, yes: PCWSTR, no: PCWST
 fn register_panel_class(instance: HINSTANCE) -> io::Result<()> {
     let controls = INITCOMMONCONTROLSEX {
         dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_LISTVIEW_CLASSES,
+        dwICC: ICC_LISTVIEW_CLASSES | ICC_LINK_CLASS,
     };
     if unsafe { InitCommonControlsEx(&controls) } == 0 {
         return Err(io::Error::last_os_error());

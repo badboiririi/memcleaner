@@ -21,7 +21,7 @@ MemCleaner 是一个面向 Windows 11 x64 的托盘内存工具，使用 Rust �
 
 ## 隐私
 
-首次打开面板时会询问是否允许统计启动实例，默认选中「拒绝」。同意后，MemCleaner 会把当前 Windows 用户对应的随机编号发送给 Cloudflare。同一编号在重启或升级后只计一次，统计库只保存这个随机编号。Cloudflare 在提供连接时会处理 IP 地址等网络信息。
+首次打开面板时会询问是否参与使用统计，默认选中「拒绝」。同意后，MemCleaner 会把当前 Windows 用户对应的随机编号发送给 Cloudflare。同一编号在重启或升级后只计一次，统计库只保存这个随机编号。Cloudflare 在提供连接时会处理 IP 地址等网络信息。
 
 在「设置」里关闭统计即可停止后续上报。手动选择「检查更新」时，程序会单独访问 Cloudflare。数据相关问题可邮件联系 [Sumuzh3](mailto:sumuzh3@gmail.com)。
 
