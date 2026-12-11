@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::core::{PCWSTR, w};
 
-const SETTINGS_KEY: PCWSTR = w!("Software\\MemFree");
+pub(crate) const SETTINGS_KEY: PCWSTR = w!("Software\\MemFree");
 const AUTO_CLEAN_VALUE: PCWSTR = w!("AutoClean");
 const LANGUAGE_VALUE: PCWSTR = w!("Language");
 const LOGIN_RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");

@@ -3,10 +3,12 @@ use super::row_actions::{
     ACTION_COLUMN, ROW_ACTION_ID, RowActions, forward_button_messages, whole_rows_height,
 };
 use super::settings::show_settings;
-use super::{scale, window_dpi};
-use crate::config::{Language, tr};
+use super::updates::{UPDATE_READY, Updates};
+use super::{confirm, scale, tr, window_dpi};
+use crate::config::Language;
 use crate::model::{ProcessInstanceKey, ProcessSnapshot, format_bytes};
 use crate::runtime::{Feedback, PanelCommand, RuntimeSnapshot};
+use crate::telemetry;
 use std::cell::{Cell, RefCell};
 use std::io;
 use std::mem::size_of;
@@ -49,7 +51,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, IDCANCEL, IDOK, KillTimer,
     MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OKCANCEL, MENUINFO,
-    MF_OWNERDRAW, MF_STRING, MIM_STYLE, MNS_NOCHECK, MSG,
+    MF_GRAYED, MF_OWNERDRAW, MF_STRING, MIM_STYLE, MNS_NOCHECK, MSG,
     MessageBoxW, MoveWindow, NONCLIENTMETRICSW,
     PostMessageW, PostQuitMessage, SM_CXVSCROLL, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOWNORMAL, SW_SHOWNA,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetMenuInfo, SetTimer,
@@ -71,6 +73,7 @@ const TITLE_BUTTON_WIDTH: i32 = 42;
 const TITLE_BUTTON_GAP: i32 = 4;
 const PANEL_MARGIN: i32 = 14;
 const ABOUT_MENU_ID: usize = 1;
+const UPDATE_MENU_ID: usize = 2;
 const PROJECT_URL: &str = env!("CARGO_PKG_REPOSITORY");
 const CONTACT_EMAIL: &str = "sumuzh3@gmail.com";
 pub(super) const SNAPSHOT_READY: u32 = WM_APP + 1;
@@ -108,6 +111,7 @@ pub(super) struct Popover {
     feedback_bounds: Cell<Option<RECT>>,
     hovered_title_button: Cell<HWND>,
     help_menu_open: Cell<bool>,
+    updates: Updates,
     cleaning: Cell<bool>,
     clean_pin: Cell<CleanPin>,
     has_feedback: Cell<bool>,
@@ -140,6 +144,7 @@ impl Popover {
             feedback_bounds: Cell::new(None),
             hovered_title_button: Cell::new(null_mut()),
             help_menu_open: Cell::new(false),
+            updates: Updates::default(),
             cleaning: Cell::new(false),
             clean_pin: Cell::new(CleanPin::Idle),
             has_feedback: Cell::new(false),
@@ -149,6 +154,26 @@ impl Popover {
 
     pub(super) fn hwnd(&self) -> HWND {
         self.hwnd.get()
+    }
+
+    pub(super) fn ask_install_stats(&self) {
+        if telemetry::consent().is_some() {
+            return;
+        }
+        let Some(allowed) = confirm(
+            self.hwnd(), tr(w!("Share install statistics?"), w!("允许统计启动实例吗？")),
+            tr(w!("If you allow, MemCleaner sends one random ID to Cloudflare to count first launches. You can change your choice in Settings."),
+                w!("同意后，MemCleaner 会向 Cloudflare 发送一次随机编号，用于统计首次启动。你可以随时在设置中修改选择。")),
+            tr(w!("Allow"), w!("允许")), tr(w!("Decline"), w!("拒绝")),
+        ) else { return };
+        if telemetry::set_consent(allowed).is_ok() {
+            let _ = self.commands.send(PanelCommand::ReloadSettings);
+        } else {
+            unsafe {
+                MessageBoxW(self.hwnd(), tr(w!("Could not save your privacy choice."), w!("无法保存隐私选择。")),
+                    w!("MemCleaner"), MB_ICONERROR);
+            }
+        }
     }
 
     pub(super) fn set_dwm_frame(&self, enabled: bool) {
@@ -590,6 +615,12 @@ impl Popover {
                 DestroyMenu(menu);
                 return;
             }
+            let (flags, update_caption) = if self.updates.pending() {
+                (MF_STRING | MF_GRAYED, tr(w!("Updating…"), w!("正在处理更新…")))
+            } else {
+                (MF_STRING, tr(w!("Check for updates"), w!("检查更新")))
+            };
+            AppendMenuW(menu, flags, UPDATE_MENU_ID, update_caption);
             self.help_menu_open.set(true);
             InvalidateRect(button, null(), 0);
             let selection = TrackPopupMenu(
@@ -601,6 +632,8 @@ impl Popover {
             DestroyMenu(menu);
             if selection == ABOUT_MENU_ID as i32 {
                 show_about(self.hwnd());
+            } else if selection == UPDATE_MENU_ID as i32 {
+                self.updates.check(self.hwnd());
             }
         }
     }
@@ -918,6 +951,7 @@ pub(super) unsafe extern "system" fn window_proc(
     if let Some(controls) = panel.controls.get() {
         match message {
             SNAPSHOT_READY => panel.refresh_pending(),
+            UPDATE_READY => panel.updates.show_result(hwnd),
             UPDATE_ROW_ACTIONS => panel.update_actions(controls),
             TITLE_HOVER => {
                 let button = lparam as HWND;
@@ -1205,7 +1239,7 @@ fn place(control: HWND, x: i32, y: i32, width: i32, height: i32) {
     unsafe { MoveWindow(control, x, y, width.max(0), height.max(0), 1) };
 }
 
-fn to_wide(text: &str) -> Vec<u16> {
+pub(super) fn to_wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 

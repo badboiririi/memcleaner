@@ -2,7 +2,9 @@ mod paint;
 mod popover;
 mod row_actions;
 mod settings;
+mod updates;
 
+use crate::config::tr;
 use crate::panel_process::{read_messages, stop_window_flash, write_messages};
 use crate::runtime::RuntimeSnapshot;
 use popover::{Popover, SNAPSHOT_READY, window_proc};
@@ -21,10 +23,11 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Controls::{
     ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+    TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDF_ALLOW_DIALOG_CANCELLATION, TaskDialogIndirect,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DispatchMessageW, GetMessageW, GetSystemMetrics, IDC_ARROW, IsDialogMessageW,
+    CreateWindowExW, DispatchMessageW, GetMessageW, GetSystemMetrics, IDC_ARROW, IDNO, IDYES, IsDialogMessageW,
     LoadCursorW, LoadIconW, MSG, PostMessageW, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
     SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage,
     WM_CLOSE, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
@@ -114,6 +117,7 @@ fn panel_message_loop(panel: &Popover) -> io::Result<()> {
         }
         UpdateWindow(hwnd);
     }
+    panel.ask_install_stats();
     let mut message = MSG::default();
     loop {
         match unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } {
@@ -128,6 +132,28 @@ fn panel_message_loop(panel: &Popover) -> io::Result<()> {
             }
         }
     }
+}
+
+fn confirm(owner: HWND, heading: PCWSTR, content: PCWSTR, yes: PCWSTR, no: PCWSTR) -> Option<bool> {
+    let buttons = [
+        TASKDIALOG_BUTTON { nButtonID: IDYES, pszButtonText: yes },
+        TASKDIALOG_BUTTON { nButtonID: IDNO, pszButtonText: no },
+    ];
+    let dialog = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        pszWindowTitle: w!("MemCleaner"),
+        pszMainInstruction: heading,
+        pszContent: content,
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: IDNO,
+        ..TASKDIALOGCONFIG::default()
+    };
+    let mut choice = IDNO;
+    (unsafe { TaskDialogIndirect(&dialog, &mut choice, null_mut(), null_mut()) } >= 0)
+        .then_some(choice == IDYES)
 }
 
 fn register_panel_class(instance: HINSTANCE) -> io::Result<()> {

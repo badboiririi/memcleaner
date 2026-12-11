@@ -6,6 +6,8 @@ mod model;
 mod monitor;
 mod panel_process;
 mod runtime;
+mod service;
+mod telemetry;
 mod tray;
 mod ui;
 

@@ -1,6 +1,7 @@
 use super::popover::font_metrics;
 use super::{scale, window_dpi};
 use crate::config::{AutoCleanSettings, Language, login_startup_enabled, set_login_startup, tr};
+use crate::telemetry;
 use std::io;
 use std::ptr::null;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -23,6 +24,7 @@ const THRESHOLD: i32 = 101;
 const INTERVAL: i32 = 102;
 const LOGIN_STARTUP: i32 = 103;
 const LANGUAGE: i32 = 104;
+const INSTALL_STATS: i32 = 105;
 const BUTTON_CLASS: u16 = 0x80;
 const EDIT_CLASS: u16 = 0x81;
 const STATIC_CLASS: u16 = 0x82;
@@ -56,12 +58,13 @@ fn settings_template() -> Vec<u32> {
         ([108, 80, 68, 13], EDIT_CLASS, THRESHOLD, edit_style, ""),
         ([10, 105, 90, 12], STATIC_CLASS, -1, 0, tr("Check interval (min)", "检查间隔（分钟）")),
         ([108, 102, 68, 13], EDIT_CLASS, INTERVAL, edit_style, ""),
-        ([66, 129, 52, 16], BUTTON_CLASS, IDOK, WS_TABSTOP | BS_DEFPUSHBUTTON as u32, tr("Save", "保存")),
-        ([124, 129, 52, 16], BUTTON_CLASS, IDCANCEL, WS_TABSTOP, tr("Cancel", "取消")),
+        ([10, 126, 166, 14], BUTTON_CLASS, INSTALL_STATS, checkbox_style, tr("Share install statistics", "允许统计启动实例")),
+        ([66, 152, 52, 16], BUTTON_CLASS, IDOK, WS_TABSTOP | BS_DEFPUSHBUTTON as u32, tr("Save", "保存")),
+        ([124, 152, 52, 16], BUTTON_CLASS, IDCANCEL, WS_TABSTOP, tr("Cancel", "取消")),
     ];
     let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | (DS_CENTER | DS_MODALFRAME | DS_SETFONT) as u32;
     let mut words = vec![style as u16, (style >> 16) as u16, 0, 0, controls.len() as u16,
-        0, 0, 186, 155, 0, 0];
+        0, 0, 186, 178, 0, 0];
     words.extend(tr("Settings", "设置").encode_utf16().chain(Some(0)));
     words.push(9);
     words.extend("Segoe UI".encode_utf16().chain(Some(0)));
@@ -93,6 +96,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 SendMessageW(combo, CB_SETCURSEL, tr(0, 1), 0);
                 CheckDlgButton(hwnd, LOGIN_STARTUP, if lparam != 0 { BST_CHECKED } else { BST_UNCHECKED });
                 CheckDlgButton(hwnd, ENABLED, checked);
+                CheckDlgButton(hwnd, INSTALL_STATS, if telemetry::consent() == Some(true) { BST_CHECKED } else { BST_UNCHECKED });
                 SetDlgItemInt(hwnd, THRESHOLD, settings.threshold, 0);
                 SetDlgItemInt(hwnd, INTERVAL, settings.interval_minutes, 0);
             }
@@ -197,6 +201,13 @@ fn save_settings(hwnd: HWND) {
     if language != Language::current() && language.save().is_err() {
         unsafe {
             MessageBoxW(hwnd, tr(w!("Could not save the language setting."), w!("无法保存语言设置。")), title, MB_ICONERROR)
+        };
+        return;
+    }
+    let allowed = unsafe { IsDlgButtonChecked(hwnd, INSTALL_STATS) } == BST_CHECKED;
+    if telemetry::consent() != Some(allowed) && telemetry::set_consent(allowed).is_err() {
+        unsafe {
+            MessageBoxW(hwnd, tr(w!("Could not save your privacy choice."), w!("无法保存隐私选择。")), title, MB_ICONERROR)
         };
         return;
     }

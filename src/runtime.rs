@@ -211,6 +211,7 @@ fn monitor_loop(
     let mut last_processes = Instant::now();
     let mut auto_settings = AutoCleanSettings::load();
     let mut next_auto_check = Instant::now() + auto_settings.interval();
+    crate::telemetry::report();
 
     loop {
         let mut changed = false;
@@ -230,6 +231,7 @@ fn monitor_loop(
                 changed = state.feedback.take().is_some();
             }
             Ok(WorkerCommand::Panel(PanelCommand::ReloadSettings)) => {
+                crate::telemetry::report();
                 let settings = AutoCleanSettings::load();
                 if settings != auto_settings {
                     auto_settings = settings;
