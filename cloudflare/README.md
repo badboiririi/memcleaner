@@ -11,11 +11,11 @@ cf d1 create --name memcleaner-installs
 cf d1 query YOUR_DATABASE_UUID --sql (Get-Content -Raw cloudflare/schema.sql)
 ```
 
-The official build uses the hostname in `src/service.rs`. If you host a fork, set it to the Worker hostname on your account before building.
+The official build uses the hostname in `src/service.rs` and the public key in `cloudflare/update-signing-public.cng`. A fork needs its own Worker hostname and signing key. Sign releases on Windows with PowerShell 7 under the Windows account that owns the `MemCleaner.UpdateSigning.v1` key. Keep access to that key for future releases. Existing installs trust its public key.
 
 ## Each release
 
-Set the new `version` in `Cargo.toml` and update `Cargo.lock`. Run the script below on Windows to check the account, build the EXE, and publish it to Cloudflare with the matching version, size, and SHA-256. The script prints the path of the versioned EXE for use on GitHub Releases.
+Set the new `version` in `Cargo.toml` and update `Cargo.lock`. Run the script below to check the account, build the EXE, sign the version information, and publish both files to Cloudflare. The script prints the path of the versioned EXE for use on GitHub Releases.
 
 ```powershell
 .\cloudflare\publish.ps1 -DatabaseId YOUR_DATABASE_UUID

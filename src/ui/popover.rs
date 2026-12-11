@@ -575,7 +575,8 @@ impl Popover {
             dwStyle: MNS_NOCHECK,
             ..MENUINFO::default()
         };
-        let update_id = if self.updates.pending() { UPDATING_MENU_ID } else { UPDATE_MENU_ID };
+        let installing = self.last_snapshot.borrow().as_ref().is_some_and(|snapshot| snapshot.updating);
+        let update_id = if self.updates.pending() || installing { UPDATING_MENU_ID } else { UPDATE_MENU_ID };
         let items = [update_id, ABOUT_MENU_ID];
         let labels = items.map(|id| {
             let (caption, caption_len) = help_menu_caption(id).expect("help menu item");
@@ -927,7 +928,11 @@ pub(super) unsafe extern "system" fn window_proc(
     if let Some(controls) = panel.controls.get() {
         match message {
             SNAPSHOT_READY => panel.refresh_pending(),
-            UPDATE_READY => panel.updates.show_result(hwnd),
+            UPDATE_READY => {
+                if let Some(release) = panel.updates.show_result(hwnd) {
+                    let _ = panel.commands.send(PanelCommand::InstallUpdate(release));
+                }
+            }
             LANGUAGE_CHANGED => {
                 controls.relabel();
                 if let Some(snapshot) = panel.last_snapshot.borrow().as_ref() {

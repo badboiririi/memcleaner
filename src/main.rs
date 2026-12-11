@@ -10,6 +10,7 @@ mod service;
 mod telemetry;
 mod tray;
 mod ui;
+mod update;
 
 use crate::config::{Language, data_dir, system_taskbar_is_dark, tr};
 use crate::model::{PressureLevel, format_bytes};
@@ -49,6 +50,12 @@ fn main() {
         std::process::exit(cleaner::run_elevated_system_clean());
     }
     Language::reload();
+    if args.get(1).is_some_and(|arg| arg == update::INSTALL_ARG) {
+        if cleaner::is_elevated() && let Err(error) = update::install(&args[2..]) {
+            write_startup_error(&format!("update_install_failed={error}"));
+        }
+        return;
+    }
     if args.get(1).is_some_and(|arg| arg == PANEL_ARG) {
         if let Err(error) = panel_options(&args[2..])
             .and_then(|(standalone, anchor)| ui::run_panel(standalone, anchor))
@@ -61,6 +68,10 @@ fn main() {
 
     let show_on_start = args.iter().any(|arg| arg == "--show")
         || !args.iter().any(|arg| arg == "--tray");
+    let update_token = match args.as_slice() {
+        [_, flag, token] if flag == update::RESTARTED_ARG => token.to_str(),
+        _ => None,
+    };
     if !cleaner::is_elevated() {
         start_with_admin_prompt(show_on_start);
         return;
@@ -82,7 +93,7 @@ fn main() {
         write_startup_error("tray_input_method_disable_failed");
     }
     let runtime = runtime::spawn_runtime();
-    if let Err(error) = run_tray(&runtime, show_on_start) {
+    if let Err(error) = run_tray(&runtime, show_on_start, update_token) {
         report_startup_error(&error, show_on_start);
     }
     runtime.shutdown_and_wait();
@@ -188,7 +199,7 @@ fn create_activation_window() -> io::Result<HWND> {
     Ok(window)
 }
 
-fn run_tray(runtime: &RuntimeHandle, show_on_start: bool) -> Result<(), String> {
+fn run_tray(runtime: &RuntimeHandle, show_on_start: bool, update_token: Option<&str>) -> Result<(), String> {
     let activation_window = create_activation_window().map_err(|error| format!("activation_window_failed={error}"))?;
     let (mut last_version, mut snapshot) = runtime.versioned_snapshot();
     let mut taskbar_dark = system_taskbar_is_dark();
@@ -211,6 +222,9 @@ fn run_tray(runtime: &RuntimeHandle, show_on_start: bool) -> Result<(), String> 
         runtime.set_wakeup(0, 0);
         return Err(format!("tray_timer_failed={}", io::Error::last_os_error()));
     }
+    if let Some(token) = update_token.filter(|_| panel.is_some()) {
+        update::started(token);
+    }
 
     let mut last_theme_check = Instant::now();
     let mut message = MSG::default();
@@ -221,6 +235,15 @@ fn run_tray(runtime: &RuntimeHandle, show_on_start: bool) -> Result<(), String> 
         }
         if received == 0 {
             break Ok(());
+        }
+        if let Some(update) = runtime.take_update() {
+            match update.start() {
+                Ok(()) => break Ok(()),
+                Err(error) => {
+                    write_startup_error(&format!("update_start_failed={error}"));
+                    runtime.update_failed();
+                }
+            }
         }
 
         let mut check_panel = false;

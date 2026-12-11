@@ -5,6 +5,7 @@ use crate::model::{
     format_signed_bytes,
 };
 use crate::monitor::{WindowsMonitor, sample_physical_available_bytes};
+use crate::update::{self, PreparedUpdate, Release};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -22,12 +23,15 @@ pub enum PanelCommand {
     ReloadSettings,
     EndProcess(ProcessInstanceKey),
     DismissFeedback,
+    InstallUpdate(Release),
 }
 
 enum WorkerCommand {
     RefreshNow,
     Panel(PanelCommand),
     CleanFinished(SystemCleanOutcome, Option<i64>),
+    UpdatePrepared(std::io::Result<PreparedUpdate>),
+    UpdateStartFailed,
     Shutdown,
 }
 
@@ -42,6 +46,7 @@ pub struct RuntimeSnapshot {
     pub dashboard: DashboardSnapshot,
     pub cleaning: bool,
     pub manual_cleaning: bool,
+    pub updating: bool,
     pub feedback: Option<Feedback>,
 }
 
@@ -62,8 +67,13 @@ impl Feedback {
     }
 }
 
+fn update_failed_feedback() -> Feedback {
+    Feedback::new("The update did not finish. Try again from Help.", "更新未完成，请从「帮助」重试。")
+}
+
 struct SharedStore {
     inner: Mutex<RuntimeSnapshot>,
+    update: Mutex<Option<PreparedUpdate>>,
     version: AtomicU64,
     wakeup_thread: AtomicU32,
     wakeup_message: AtomicU32,
@@ -125,6 +135,14 @@ impl RuntimeHandle {
         }
     }
 
+    pub fn take_update(&self) -> Option<PreparedUpdate> {
+        self.shared.update.lock().ok().and_then(|mut update| update.take())
+    }
+
+    pub fn update_failed(&self) {
+        let _ = self.cmd_tx.send(WorkerCommand::UpdateStartFailed);
+    }
+
     pub fn shutdown_and_wait(&self) {
         let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -145,10 +163,12 @@ pub fn spawn_runtime() -> RuntimeHandle {
         },
         cleaning: false,
         manual_cleaning: false,
+        updating: false,
         feedback: None,
     };
     let shared = Arc::new(SharedStore {
         inner: Mutex::new(state.clone()),
+        update: Mutex::new(None),
         version: AtomicU64::new(1),
         wakeup_thread: AtomicU32::new(0),
         wakeup_message: AtomicU32::new(0),
@@ -186,6 +206,7 @@ fn monitor_loop(
     panel_pid: &AtomicU32,
 ) {
     let (clean_tx, clean_rx) = mpsc::channel();
+    let update_tx = cmd_tx.clone();
 
     thread::Builder::new()
         .name("memfree-cleaner".to_string())
@@ -211,6 +232,7 @@ fn monitor_loop(
     let mut last_processes = Instant::now();
     let mut auto_settings = AutoCleanSettings::load();
     let mut next_auto_check = Instant::now() + auto_settings.interval();
+    let mut prepared_update = None;
     crate::telemetry::report();
 
     loop {
@@ -242,7 +264,31 @@ fn monitor_loop(
                     refresh = true;
                 }
             }
-            Ok(WorkerCommand::Panel(PanelCommand::SystemClean)) if !state.cleaning => {
+            Ok(WorkerCommand::Panel(PanelCommand::InstallUpdate(release))) if !state.updating => {
+                let update_tx = update_tx.clone();
+                state.updating = thread::Builder::new().name("memcleaner-update".into()).spawn(move || {
+                    let _ = update_tx.send(WorkerCommand::UpdatePrepared(update::prepare(release)));
+                }).is_ok();
+                state.feedback = Some(if state.updating {
+                    Feedback::new("Downloading update…", "正在下载更新…")
+                } else {
+                    update_failed_feedback()
+                });
+                changed = true;
+            }
+            Ok(WorkerCommand::UpdatePrepared(Ok(update))) => {
+                prepared_update = Some(update);
+                if state.cleaning {
+                    state.feedback = Some(Feedback::new("The update will restart after cleanup.", "清理完成后将自动更新。"));
+                    changed = true;
+                }
+            }
+            Ok(WorkerCommand::UpdatePrepared(Err(_)) | WorkerCommand::UpdateStartFailed) => {
+                state.updating = false;
+                state.feedback = Some(update_failed_feedback());
+                changed = true;
+            }
+            Ok(WorkerCommand::Panel(PanelCommand::SystemClean)) if !state.cleaning && !state.updating => {
                 clean_request = Some(CleanRequest::Manual);
             }
             Ok(WorkerCommand::CleanFinished(outcome, available_change)) => {
@@ -268,7 +314,18 @@ fn monitor_loop(
                 });
                 refresh = true;
             }
-            Ok(WorkerCommand::Panel(PanelCommand::SystemClean | PanelCommand::EndProcess(_))) => {}
+            Ok(WorkerCommand::Panel(PanelCommand::SystemClean | PanelCommand::EndProcess(_) | PanelCommand::InstallUpdate(_))) => {}
+        }
+
+        if !state.cleaning && let Some(update) = prepared_update.take() {
+            if let Ok(mut ready) = shared.update.lock() {
+                *ready = Some(update);
+                state.feedback = Some(Feedback::new("Installing update and restarting…", "正在安装更新，即将重启…"));
+            } else {
+                state.updating = false;
+                state.feedback = Some(update_failed_feedback());
+            }
+            changed = true;
         }
 
         if refresh || last_system.elapsed() >= SYSTEM_INTERVAL {
@@ -280,7 +337,7 @@ fn monitor_loop(
                 Err(_) => false,
             };
             last_system = Instant::now();
-            if auto_settings.enabled && !state.cleaning
+            if auto_settings.enabled && !state.cleaning && !state.updating
                 && clean_request.is_none() && last_system >= next_auto_check
             {
                 next_auto_check = last_system + auto_settings.interval();

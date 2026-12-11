@@ -13,7 +13,7 @@ MemCleaner is a lightweight, open-source tray utility for Windows 11 x64. It sho
 - Under **Settings**, you can change **Language**, enable **Auto cleanup**, or start MemCleaner when you sign in. Auto cleanup is off by default. When enabled with the defaults, it checks every 15 minutes and runs at 90% memory usage.
 - To end a process, choose **End**, then verify its name and PID. Save any open work in that application before confirming.
 - Closing the panel keeps MemCleaner in the tray. Choose **Exit** from the tray menu to quit.
-- Choose **Help → Check for updates** to save a newer EXE. Exit MemCleaner from the tray before opening the new file.
+- Choose **Help → Check for updates → Update now**. MemCleaner installs the verified update in the original location and restarts. If you are upgrading from 0.1.0 or 0.1.1, switch to the first version with automatic updates once using the downloaded EXE.
 
 Cleanup trims the Windows file cache and process working sets. Windows can load those pages again when applications need them, so the effect varies with workload. [Windows memory counters](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-performance_information)
 

@@ -32,10 +32,32 @@ try {
     $artifact = Join-Path $downloads $filename
     Copy-Item -LiteralPath $exe.FullName -Destination $artifact -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'worker.js') -Destination $bundle -Force
+    $sha256 = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+    $size = $exe.Length.ToString([Globalization.CultureInfo]::InvariantCulture)
+    $signed = [string]::Join([string][char]10, [string[]]@('MemCleaner update v1', $version, $size, $sha256, ''))
+    $key = [System.Security.Cryptography.CngKey]::Open('MemCleaner.UpdateSigning.v1')
+    try {
+        $expectedKey = [System.IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'update-signing-public.cng'))
+        $publicKey = $key.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
+        if ([Convert]::ToBase64String($publicKey) -cne [Convert]::ToBase64String($expectedKey)) {
+            throw 'The signing key does not match the public key built into MemCleaner.'
+        }
+        $signer = [System.Security.Cryptography.ECDsaCng]::new($key)
+        try {
+            $signature = $signer.SignData([Text.Encoding]::UTF8.GetBytes($signed),
+                [System.Security.Cryptography.HashAlgorithmName]::SHA256,
+                [System.Security.Cryptography.DSASignatureFormat]::IeeeP1363FixedFieldConcatenation)
+        } finally {
+            $signer.Dispose()
+        }
+    } finally {
+        $key.Dispose()
+    }
     @{
         version = $version
         size = $exe.Length
-        sha256 = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+        sha256 = $sha256
+        signature = [Convert]::ToHexString($signature).ToLowerInvariant()
     } | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $assets 'latest.json') -Encoding ascii
     "/latest.json`n  Cache-Control: no-cache`n/downloads/*`n  Content-Disposition: attachment" |
         Set-Content -LiteralPath (Join-Path $assets '_headers') -Encoding ascii
