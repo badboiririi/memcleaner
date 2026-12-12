@@ -3,18 +3,17 @@ use crate::monitor::HandleGuard;
 use crate::tray::{SingleInstanceAcquire, SingleInstanceGuard};
 use std::ffi::c_void;
 use std::mem::{size_of, transmute, zeroed};
-use std::os::windows::process::CommandExt;
-use std::process::Command;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GetLastError, HANDLE, LUID};
 use windows_sys::Win32::Security::{
-    AdjustTokenPrivileges, GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
-    SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY,
-    TokenElevation,
+    AdjustTokenPrivileges, GetTokenInformation, ImpersonateSelf, LUID_AND_ATTRIBUTES,
+    LookupPrivilegeValueW, RevertToSelf, SE_PRIVILEGE_ENABLED, SecurityImpersonation,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenElevation,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::SetSystemFileCacheSize;
-use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken};
+use windows_sys::core::{PCWSTR, w};
 
 pub const SYSTEM_CLEAN_ARG: &str = "--system-clean";
 
@@ -29,23 +28,8 @@ const EXIT_ALREADY_RUNNING: i32 = 5;
 
 type NtSetSystemInformation = unsafe extern "system" fn(i32, *mut c_void, u32) -> i32;
 
-pub fn launch_system_clean() -> SystemCleanOutcome {
-    let Ok(exe) = std::env::current_exe() else {
-        return SystemCleanOutcome::LaunchFailed;
-    };
-    let Ok(mut child) = Command::new(exe)
-        .arg(SYSTEM_CLEAN_ARG)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-    else {
-        return SystemCleanOutcome::LaunchFailed;
-    };
-    child.wait().ok().and_then(|status| status.code())
-        .map_or(SystemCleanOutcome::Failed, clean_outcome)
-}
-
-fn clean_outcome(exit_code: i32) -> SystemCleanOutcome {
-    match exit_code {
+pub fn clean_system() -> SystemCleanOutcome {
+    match run_elevated_system_clean() {
         EXIT_OK => SystemCleanOutcome::Completed,
         EXIT_MISSING_PRIVILEGE => SystemCleanOutcome::MissingPrivilege,
         EXIT_PARTIAL => SystemCleanOutcome::Partial,
@@ -78,12 +62,27 @@ pub fn run_elevated_system_clean() -> i32 {
         Err(_) => return EXIT_FAILED,
     };
 
-    if !enable_privilege("SeProfileSingleProcessPrivilege") {
+    if unsafe { ImpersonateSelf(SecurityImpersonation) } == 0 {
+        return EXIT_MISSING_PRIVILEGE;
+    }
+    let result = clean_with_thread_token();
+    if unsafe { RevertToSelf() } == 0 {
+        std::process::abort();
+    }
+    result
+}
+
+fn clean_with_thread_token() -> i32 {
+    let mut token = null_mut();
+    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, 1, &mut token) } == 0 {
+        return EXIT_MISSING_PRIVILEGE;
+    }
+    let token = HandleGuard(token);
+    if !enable_privilege(token.0, w!("SeProfileSingleProcessPrivilege")) {
         return EXIT_MISSING_PRIVILEGE;
     }
 
-    let ntdll = to_wide_null("ntdll.dll");
-    let module = unsafe { GetModuleHandleW(ntdll.as_ptr()) };
+    let module = unsafe { GetModuleHandleW(w!("ntdll.dll")) };
     if module.is_null() {
         return EXIT_FAILED;
     }
@@ -92,7 +91,7 @@ pub fn run_elevated_system_clean() -> i32 {
         return EXIT_FAILED;
     };
     let set_information: NtSetSystemInformation = unsafe { transmute(address) };
-    let file_cache_trimmed = enable_privilege("SeIncreaseQuotaPrivilege")
+    let file_cache_trimmed = enable_privilege(token.0, w!("SeIncreaseQuotaPrivilege"))
         && unsafe { SetSystemFileCacheSize(usize::MAX, usize::MAX, 0) != 0 };
 
     let mut command = MEMORY_EMPTY_WORKING_SETS;
@@ -111,23 +110,9 @@ pub fn run_elevated_system_clean() -> i32 {
     }
 }
 
-fn enable_privilege(name: &str) -> bool {
-    let mut token: HANDLE = null_mut();
-    let opened = unsafe {
-        OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-            &mut token,
-        )
-    };
-    if opened == 0 || token.is_null() {
-        return false;
-    }
-    let _guard = HandleGuard(token);
-
-    let wide = to_wide_null(name);
+fn enable_privilege(token: HANDLE, name: PCWSTR) -> bool {
     let mut luid: LUID = unsafe { zeroed() };
-    let looked_up = unsafe { LookupPrivilegeValueW(null(), wide.as_ptr(), &mut luid) };
+    let looked_up = unsafe { LookupPrivilegeValueW(null(), name, &mut luid) };
     if looked_up == 0 {
         return false;
     }
@@ -154,8 +139,4 @@ fn enable_privilege(name: &str) -> bool {
         return false;
     }
     unsafe { GetLastError() == ERROR_SUCCESS }
-}
-
-fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }

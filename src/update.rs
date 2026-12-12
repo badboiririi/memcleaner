@@ -3,7 +3,7 @@ use crate::tray::{SingleInstanceAcquire, SingleInstanceGuard};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
@@ -19,8 +19,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_P256_ALG_HANDLE, BCRYPT_SHA256_ALG_HANDLE,
-    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptDestroyKey, BCryptGenRandom, BCryptHash,
-    BCryptImportKeyPair, BCryptVerifySignature,
+    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptCreateHash, BCryptDestroyHash, BCryptDestroyKey,
+    BCryptFinishHash, BCryptGenRandom, BCryptHashData, BCryptImportKeyPair, BCryptVerifySignature,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -69,7 +69,7 @@ impl Release {
                 .map_err(|_| invalid())?;
         }
         let signed = format!("MemCleaner update v1\n{}\n{}\n{}\n", self.version, self.size, self.sha256);
-        let digest = sha256(signed.as_bytes())?;
+        let digest = sha256(&mut signed.as_bytes(), signed.len())?;
         let mut key = null_mut();
         unsafe {
             if BCryptImportKeyPair(BCRYPT_ECDSA_P256_ALG_HANDLE, null_mut(), BCRYPT_ECCPUBLIC_BLOB,
@@ -90,17 +90,12 @@ impl Release {
     fn is_newer(&self) -> io::Result<bool> {
         Ok(parse_version(&self.version).ok_or_else(invalid)? > parse_version(VERSION).ok_or_else(invalid)?)
     }
-
-    fn verify_bytes(&self, bytes: &[u8]) -> io::Result<()> {
-        if bytes.len() != self.size || service::hex(&sha256(bytes)?) != self.sha256 {
-            return Err(invalid());
-        }
-        Ok(())
-    }
 }
 
 pub fn check() -> io::Result<Option<Release>> {
-    let release: Release = serde_json::from_slice(&service::request(w!("/latest.json"), None, MANIFEST_LIMIT)?)?;
+    let mut manifest = Vec::new();
+    service::request(w!("/latest.json"), None, MANIFEST_LIMIT, &mut manifest)?;
+    let release: Release = serde_json::from_slice(&manifest)?;
     if !release.is_newer()? {
         return Ok(None);
     }
@@ -138,10 +133,17 @@ pub fn prepare(release: Release) -> io::Result<PreparedUpdate> {
     fs::create_dir(&folder)?;
     let staged = PreparedUpdate { target, folder, token, handed_off: false };
     let request = wide(format!("/downloads/MemCleaner-v{}-windows-x64.exe", release.version).as_ref());
-    let data = service::request(request.as_ptr(), None, release.size)?;
-    release.verify_bytes(&data)?;
-    write_new(&staged.folder.join(RUNNER), &data)?;
-    write_new(&staged.folder.join(MANIFEST), &serde_json::to_vec(&release)?)?;
+    let download = staged.folder.join(REPLACEMENT);
+    let mut file = OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_READ).create_new(true)
+        .open(&download)?;
+    service::request(request.as_ptr(), None, release.size, &mut file)?;
+    file.rewind()?;
+    verify_file(&mut file, &release)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&download, staged.folder.join(RUNNER))?;
+    let manifest = serde_json::to_vec(&release)?;
+    write_new(&staged.folder.join(MANIFEST), &mut manifest.as_slice())?;
     Ok(staged)
 }
 
@@ -149,7 +151,7 @@ impl PreparedUpdate {
     pub fn start(mut self) -> io::Result<()> {
         let release = read_release(&self.folder)?;
         let runner = self.folder.join(RUNNER);
-        let (_verified_file, _) = verified_exe(&runner, &release)?;
+        let _verified_file = verified_exe(&runner, &release)?;
         let ready = event("installer", &self.token)?;
         let mut child = Command::new(&runner).arg(INSTALL_ARG).arg(&self.target)
             .arg(std::process::id().to_string()).arg(&self.token)
@@ -179,7 +181,7 @@ pub fn install(args: &[OsString]) -> io::Result<()> {
     if release.version != VERSION {
         return Err(invalid());
     }
-    let (_verified_file, bytes) = verified_exe(&runner, &release)?;
+    let mut verified_file = verified_exe(&runner, &release)?;
     let parent = open_parent(pid, &target)?;
     signal("installer", token)?;
     if unsafe { WaitForSingleObject(parent.0, 30_000) } != WAIT_OBJECT_0 {
@@ -191,11 +193,9 @@ pub fn install(args: &[OsString]) -> io::Result<()> {
     let backup = folder.join(BACKUP);
     let mut replaced = false;
     let result = (|| {
-        write_new(&replacement, &bytes)?;
-        let mut previous = OpenOptions::new().create_new(true).write(true).open(&backup)?;
-        io::copy(&mut File::open(&target)?, &mut previous)?;
-        previous.sync_all()?;
-        drop(previous);
+        verified_file.rewind()?;
+        write_new(&replacement, &mut verified_file)?;
+        write_new(&backup, &mut File::open(&target)?)?;
         replace(&replacement, &target)?;
         replaced = true;
         restart(&target, token, Some(&release))
@@ -281,9 +281,9 @@ fn is_stage_folder(folder: &Path) -> bool {
     })
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_new(path: &Path, source: &mut dyn Read) -> io::Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(bytes)?;
+    io::copy(source, &mut file)?;
     file.sync_all()
 }
 
@@ -298,12 +298,19 @@ fn read_release(folder: &Path) -> io::Result<Release> {
     Ok(release)
 }
 
-fn verified_exe(path: &Path, release: &Release) -> io::Result<(File, Vec<u8>)> {
-    let file = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)?;
-    let mut data = Vec::new();
-    (&file).take((release.size + 1) as u64).read_to_end(&mut data)?;
-    release.verify_bytes(&data)?;
-    Ok((file, data))
+fn verified_exe(path: &Path, release: &Release) -> io::Result<File> {
+    let mut file = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)?;
+    verify_file(&mut file, release)?;
+    Ok(file)
+}
+
+fn verify_file(file: &mut File, release: &Release) -> io::Result<()> {
+    if file.metadata()?.len() != release.size as u64
+        || service::hex(&sha256(file, release.size)?) != release.sha256
+    {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 fn replace(from: &Path, to: &Path) -> io::Result<()> {
@@ -385,14 +392,30 @@ fn lower_hex(text: &str, len: usize) -> bool {
     text.len() == len && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn sha256(data: &[u8]) -> io::Result<[u8; 32]> {
-    let mut hash = [0; 32];
-    if unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, null(), 0, data.as_ptr(), data.len() as u32,
-        hash.as_mut_ptr(), hash.len() as u32) } < 0
+fn sha256(source: &mut dyn Read, mut remaining: usize) -> io::Result<[u8; 32]> {
+    let mut hash = null_mut();
+    if unsafe { BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut hash, null_mut(), 0, null(), 0, 0) } < 0
     {
         return Err(invalid());
     }
-    Ok(hash)
+    let result = (|| {
+        let mut buffer = [0; 8192];
+        while remaining != 0 {
+            let size = remaining.min(buffer.len());
+            source.read_exact(&mut buffer[..size])?;
+            if unsafe { BCryptHashData(hash, buffer.as_ptr(), size as u32, 0) } < 0 {
+                return Err(invalid());
+            }
+            remaining -= size;
+        }
+        let mut digest = [0; 32];
+        if unsafe { BCryptFinishHash(hash, digest.as_mut_ptr(), digest.len() as u32, 0) } < 0 {
+            return Err(invalid());
+        }
+        Ok(digest)
+    })();
+    unsafe { BCryptDestroyHash(hash) };
+    result
 }
 
 fn wide(text: &std::ffi::OsStr) -> Vec<u16> {

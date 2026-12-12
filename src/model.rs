@@ -1,4 +1,5 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
@@ -54,13 +55,43 @@ impl SystemMemorySnapshot {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessSnapshot {
     pub key: ProcessInstanceKey,
-    pub name: String,
+    pub name: Arc<str>,
     pub working_set_bytes: u64,
     pub uses_shared_ws_fallback: bool,
     pub can_end: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ProcessRow<'a>(u32, u64, #[serde(borrow)] Cow<'a, str>, u64, bool, bool);
+
+impl Serialize for ProcessSnapshot {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ProcessRow(
+            self.key.pid,
+            self.key.creation_time_100ns,
+            Cow::Borrowed(&self.name),
+            self.working_set_bytes,
+            self.uses_shared_ws_fallback,
+            self.can_end,
+        ).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ProcessSnapshot {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let ProcessRow(pid, creation_time_100ns, name, working_set_bytes, uses_shared_ws_fallback, can_end) =
+            ProcessRow::deserialize(deserializer)?;
+        Ok(Self {
+            key: ProcessInstanceKey { pid, creation_time_100ns },
+            name: Arc::from(name.as_ref()),
+            working_set_bytes,
+            uses_shared_ws_fallback,
+            can_end,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,7 +108,7 @@ pub enum SystemCleanOutcome {
 pub struct DashboardSnapshot {
     pub system: SystemMemorySnapshot,
     pub system_sample_ok: bool,
-    pub processes: Arc<[ProcessSnapshot]>,
+    pub processes: Arc<Vec<ProcessSnapshot>>,
     pub process_sample_ok: bool,
 }
 

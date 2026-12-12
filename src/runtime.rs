@@ -1,10 +1,10 @@
-use crate::cleaner::launch_system_clean;
+use crate::cleaner::clean_system;
 use crate::config::{AutoCleanSettings, Language, tr};
 use crate::model::{
     DashboardSnapshot, ProcessInstanceKey, SystemCleanOutcome, SystemMemorySnapshot,
     format_signed_bytes,
 };
-use crate::monitor::{WindowsMonitor, sample_physical_available_bytes};
+use crate::monitor::{WindowsMonitor, sample_system};
 use crate::update::{self, PreparedUpdate, Release};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -153,12 +153,12 @@ impl RuntimeHandle {
 }
 
 pub fn spawn_runtime() -> RuntimeHandle {
-    let system = WindowsMonitor::new().sample_system().ok();
+    let system = sample_system();
     let state = RuntimeSnapshot {
         dashboard: DashboardSnapshot {
             system_sample_ok: system.is_some(),
             system: system.unwrap_or_else(empty_system_snapshot),
-            processes: Arc::from([]),
+            processes: Arc::new(Vec::new()),
             process_sample_ok: true,
         },
         cleaning: false,
@@ -205,28 +205,6 @@ fn monitor_loop(
     cmd_rx: Receiver<WorkerCommand>,
     panel_pid: &AtomicU32,
 ) {
-    let (clean_tx, clean_rx) = mpsc::channel();
-    let update_tx = cmd_tx.clone();
-
-    thread::Builder::new()
-        .name("memfree-cleaner".to_string())
-        .spawn(move || {
-            while let Ok(()) = clean_rx.recv() {
-                let before = sample_physical_available_bytes();
-                let outcome = launch_system_clean();
-                let available_change = before
-                    .zip(sample_physical_available_bytes())
-                    .map(|(a, b)| (b as i64).saturating_sub(a as i64));
-                if cmd_tx
-                    .send(WorkerCommand::CleanFinished(outcome, available_change))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .ok();
-
     let mut monitor = WindowsMonitor::new();
     let mut last_system = Instant::now();
     let mut last_processes = Instant::now();
@@ -265,7 +243,7 @@ fn monitor_loop(
                 }
             }
             Ok(WorkerCommand::Panel(PanelCommand::InstallUpdate(release))) if !state.updating => {
-                let update_tx = update_tx.clone();
+                let update_tx = cmd_tx.clone();
                 state.updating = thread::Builder::new().name("memcleaner-update".into()).spawn(move || {
                     let _ = update_tx.send(WorkerCommand::UpdatePrepared(update::prepare(release)));
                 }).is_ok();
@@ -304,7 +282,7 @@ fn monitor_loop(
             {
                 let name = state.dashboard.processes.iter()
                     .find(|process| process.key == key)
-                    .map(|process| process.name.as_str());
+                    .map(|process| process.name.as_ref());
                 state.feedback = Some(match monitor.end_process(key) {
                     Ok(()) => Feedback::new(
                         format!("Ended {} (PID {})", name.unwrap_or("selected process"), key.pid),
@@ -329,12 +307,12 @@ fn monitor_loop(
         }
 
         if refresh || last_system.elapsed() >= SYSTEM_INTERVAL {
-            state.dashboard.system_sample_ok = match monitor.sample_system() {
-                Ok(system) => {
+            state.dashboard.system_sample_ok = match sample_system() {
+                Some(system) => {
                     state.dashboard.system = system;
                     true
                 }
-                Err(_) => false,
+                None => false,
             };
             last_system = Instant::now();
             if auto_settings.enabled && !state.cleaning && !state.updating
@@ -352,7 +330,15 @@ fn monitor_loop(
 
         if let Some(request) = clean_request {
             debug_assert!(!state.cleaning);
-            state.cleaning = clean_tx.send(()).is_ok();
+            let clean_tx = cmd_tx.clone();
+            state.cleaning = thread::Builder::new().name("memfree-cleaner".into()).spawn(move || {
+                let before = sample_system();
+                let outcome = clean_system();
+                let available_change = before.zip(sample_system()).map(|(before, after)| {
+                    (after.physical_available_bytes as i64).saturating_sub(before.physical_available_bytes as i64)
+                });
+                let _ = clean_tx.send(WorkerCommand::CleanFinished(outcome, available_change));
+            }).is_ok();
             state.manual_cleaning = state.cleaning && request == CleanRequest::Manual;
             state.feedback = (!state.cleaning).then(|| clean_feedback(SystemCleanOutcome::LaunchFailed, None, false));
             changed = true;
@@ -365,11 +351,11 @@ fn monitor_loop(
                     if let Some(panel) = processes.iter_mut().find(|process| process.key.pid == open_panel_pid) {
                         panel.can_end = false;
                     }
-                    state.dashboard.processes = processes.into();
+                    state.dashboard.processes = Arc::new(processes);
                     state.dashboard.process_sample_ok = true;
                 }
                 Err(_) => {
-                    state.dashboard.processes = Arc::from([]);
+                    state.dashboard.processes = Arc::new(Vec::new());
                     state.dashboard.process_sample_ok = false;
                 }
             }

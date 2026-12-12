@@ -1,7 +1,8 @@
 use crate::config::{friendly_app_name_from_path, normalize_exe_path};
 use crate::model::{ProcessInstanceKey, ProcessSnapshot, SystemMemorySnapshot};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::mem::{size_of, zeroed};
+use std::sync::Arc;
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::ProcessStatus::{
     K32EnumProcesses, K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -16,8 +17,9 @@ use windows_sys::Win32::System::Threading::{
 };
 
 struct CachedMeta {
-    name: String,
+    name: Arc<str>,
     can_end: bool,
+    seen: bool,
 }
 
 pub struct WindowsMonitor {
@@ -60,10 +62,11 @@ impl WindowsMonitor {
                 .map(friendly_app_name_from_path)
                 .unwrap_or_else(|| format!("PID {pid}"));
             let can_end = self.can_end_cached(handle, key.pid, raw_path.as_deref());
-            self.meta_cache.insert(key, CachedMeta { name, can_end });
+            self.meta_cache.insert(key, CachedMeta { name: name.into(), can_end, seen: false });
         }
 
-        let meta = self.meta_cache.get(&key)?;
+        let meta = self.meta_cache.get_mut(&key)?;
+        meta.seen = true;
         Some(ProcessSnapshot {
             key,
             name: meta.name.clone(),
@@ -155,33 +158,17 @@ impl WindowsMonitor {
         self.meta_cache.clear();
     }
 
-    pub fn sample_system(&mut self) -> Result<SystemMemorySnapshot, String> {
-        let mut info: PERFORMANCE_INFORMATION = unsafe { zeroed() };
-        info.cb = size_of::<PERFORMANCE_INFORMATION>() as u32;
-        let ok = unsafe { K32GetPerformanceInfo(&mut info, info.cb) };
-        if ok == 0 {
-            return Err("K32GetPerformanceInfo failed".to_string());
-        }
-        let page = info.PageSize as u64;
-        Ok(SystemMemorySnapshot {
-            physical_total_bytes: (info.PhysicalTotal as u64).saturating_mul(page),
-            physical_available_bytes: (info.PhysicalAvailable as u64).saturating_mul(page),
-        })
-    }
-
     pub fn sample_processes(&mut self) -> Result<Vec<ProcessSnapshot>, String> {
         let pids = enumerate_pids()?;
         let mut results = Vec::with_capacity(pids.len());
-        let mut active_keys = HashSet::with_capacity(pids.len());
 
         for pid in pids {
             if let Some(snapshot) = self.query_process(pid) {
-                active_keys.insert(snapshot.key);
                 results.push(snapshot);
             }
         }
 
-        self.meta_cache.retain(|key, _| active_keys.contains(key));
+        self.meta_cache.retain(|_, meta| std::mem::take(&mut meta.seen));
         results.sort_unstable_by_key(|process| {
             (std::cmp::Reverse(process.working_set_bytes), process.key)
         });
@@ -204,14 +191,18 @@ fn windows_directory() -> Option<String> {
     Some(format!("{}\\", path.trim_end_matches('\\')))
 }
 
-pub fn sample_physical_available_bytes() -> Option<u64> {
+pub fn sample_system() -> Option<SystemMemorySnapshot> {
     let mut info: PERFORMANCE_INFORMATION = unsafe { zeroed() };
     info.cb = size_of::<PERFORMANCE_INFORMATION>() as u32;
     let ok = unsafe { K32GetPerformanceInfo(&mut info, info.cb) };
     if ok == 0 {
         return None;
     }
-    Some((info.PhysicalAvailable as u64).saturating_mul(info.PageSize as u64))
+    let page = info.PageSize as u64;
+    Some(SystemMemorySnapshot {
+        physical_total_bytes: (info.PhysicalTotal as u64).saturating_mul(page),
+        physical_available_bytes: (info.PhysicalAvailable as u64).saturating_mul(page),
+    })
 }
 
 fn query_process_creation(handle: HANDLE) -> Option<u64> {

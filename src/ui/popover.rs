@@ -127,7 +127,7 @@ impl Popover {
             hwnd: Cell::new(null_mut()),
             controls: Cell::new(None),
             rows: RefCell::new(Rows {
-                processes: Arc::from([]),
+                processes: Arc::new(Vec::new()),
                 filtered: None,
             }),
             row_actions: RefCell::new(RowActions::default()),
@@ -278,7 +278,7 @@ impl Popover {
         }
 
         self.process_sample_ok.set(dashboard.process_sample_ok);
-        let new_processes = self.rows.borrow().processes.as_ref() != dashboard.processes.as_ref();
+        let new_processes = self.rows.borrow().processes != dashboard.processes;
         if new_processes {
             self.update_rows(controls, dashboard.processes.clone(), false, live);
         } else {
@@ -363,7 +363,7 @@ impl Popover {
     fn update_rows(
         &self,
         controls: Controls,
-        processes: Arc<[ProcessSnapshot]>,
+        processes: Arc<Vec<ProcessSnapshot>>,
         search_changed: bool,
         live: bool,
     ) {
@@ -461,7 +461,7 @@ impl Popover {
         let cleaning = self.cleaning.get();
         self.row_actions.borrow_mut().sync(
             controls.list, self.body_font(), self.dpi.get(), rows.len(),
-            |index| rows.get(index).map(|process| (process.key, process.name.as_str(), process.can_end && !cleaning)),
+            |index| rows.get(index).map(|process| (process.key, process.name.as_ref(), process.can_end && !cleaning)),
         );
     }
 
@@ -1060,7 +1060,7 @@ unsafe extern "system" fn title_button_proc(
 }
 
 struct Rows {
-    processes: Arc<[ProcessSnapshot]>,
+    processes: Arc<Vec<ProcessSnapshot>>,
     filtered: Option<Vec<usize>>,
 }
 

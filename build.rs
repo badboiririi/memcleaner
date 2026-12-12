@@ -6,7 +6,7 @@ fn main() {
     println!("cargo::rerun-if-changed=memfree.manifest");
     println!("cargo::rerun-if-changed=memfree.ico");
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR missing"));
     let manifest = root.join("memfree.manifest");
     let res = build_icon_res(&root.join("memfree.ico"));
 

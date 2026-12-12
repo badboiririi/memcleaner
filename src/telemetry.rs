@@ -45,7 +45,7 @@ pub fn report() {
             }
         };
         if consent() == Some(true) {
-            service::request(w!("/api/install"), Some(service::hex(&id).as_bytes()), 0)?;
+            service::request(w!("/api/install"), Some(service::hex(&id).as_bytes()), 0, &mut io::sink())?;
             save(SENT, &[1])?;
         }
         Ok::<_, io::Error>(())

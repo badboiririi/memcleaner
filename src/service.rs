@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::io;
+use std::io::{self, Write};
 use std::mem::size_of_val;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Networking::WinHttp::{
@@ -26,7 +26,7 @@ impl Drop for HttpHandle {
     }
 }
 
-pub fn request(path: PCWSTR, body: Option<&[u8]>, limit: usize) -> io::Result<Vec<u8>> {
+pub fn request(path: PCWSTR, body: Option<&[u8]>, limit: usize, output: &mut dyn Write) -> io::Result<()> {
     let session = HttpHandle::new(unsafe {
         WinHttpOpen(w!("MemCleaner"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0)
     })?;
@@ -60,7 +60,7 @@ pub fn request(path: PCWSTR, body: Option<&[u8]>, limit: usize) -> io::Result<Ve
     if status != expected {
         return Err(io::Error::other(format!("HTTP {status}")));
     }
-    let mut result = Vec::new();
+    let mut received = 0;
     let mut chunk = [0u8; 8192];
     while limit != 0 {
         let mut read = 0;
@@ -70,12 +70,13 @@ pub fn request(path: PCWSTR, body: Option<&[u8]>, limit: usize) -> io::Result<Ve
         if read == 0 {
             break;
         }
-        if result.len() + read as usize > limit {
+        received += read as usize;
+        if received > limit {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        result.extend_from_slice(&chunk[..read as usize]);
+        output.write_all(&chunk[..read as usize])?;
     }
-    Ok(result)
+    Ok(())
 }
 
 pub fn hex(bytes: &[u8]) -> String {
