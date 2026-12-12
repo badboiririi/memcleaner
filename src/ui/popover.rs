@@ -297,14 +297,17 @@ impl Popover {
         }
 
         self.sync_clean_pin(snapshot, request_handled, refresh_changed);
-        if busy_changed || !live {
+        let update_changed = self.last_snapshot.borrow().as_ref()
+            .is_none_or(|last| last.updating != snapshot.updating);
+        if busy_changed || update_changed {
+            let enabled = !busy && !snapshot.updating;
             unsafe {
-                if busy && GetFocus() == controls.clean {
+                if !enabled && GetFocus() == controls.clean {
                     SetFocus(self.hwnd());
                 }
-                EnableWindow(controls.clean, (!busy) as i32);
+                EnableWindow(controls.clean, enabled as i32);
             }
-            if live {
+            if live && busy_changed {
                 self.request_actions();
             }
         }
@@ -338,12 +341,12 @@ impl Popover {
         *self.last_snapshot.borrow_mut() = Some(snapshot.clone());
     }
 
-    fn pin_for_clean(&self, next: CleanPin) {
+    fn pin_for_clean(&self) {
         let hwnd = self.hwnd();
         if hwnd.is_null() {
             return;
         }
-        let was = self.clean_pin.replace(next);
+        let was = self.clean_pin.replace(CleanPin::Requested);
         unsafe {
             if was == CleanPin::Settling {
                 KillTimer(hwnd, UNPIN_CLEAN_TIMER);
@@ -397,12 +400,9 @@ impl Popover {
     }
 
     fn sync_clean_pin(&self, snapshot: &RuntimeSnapshot, request_handled: bool, refresh_changed: bool) {
-        if snapshot.manual_cleaning {
-            self.pin_for_clean(CleanPin::Active);
-            return;
-        }
         match self.clean_pin.get() {
-            CleanPin::Active => self.schedule_unpin(),
+            CleanPin::Requested if snapshot.manual_cleaning => self.clean_pin.set(CleanPin::Active),
+            CleanPin::Active if !snapshot.manual_cleaning => self.schedule_unpin(),
             CleanPin::Requested if request_handled => {
                 if snapshot.cleaning
                     || snapshot.feedback.as_ref().is_some_and(|feedback| feedback.clean_launch_failed)
@@ -413,7 +413,7 @@ impl Popover {
                     self.schedule_unpin();
                 }
             }
-            CleanPin::Idle | CleanPin::Requested | CleanPin::Settling => {}
+            _ => {}
         }
     }
 
@@ -588,13 +588,13 @@ impl Popover {
                 let since = self.last_snapshot.borrow().as_ref().map_or(0, |snapshot| snapshot.clean_attempt_seq);
                 self.pending_manual_clean.set(Some(since));
                 self.cleaning.set(true);
-                self.pin_for_clean(CleanPin::Requested);
+                self.pin_for_clean();
                 self.sampler.pause();
                 unsafe {
                     if GetFocus() == controls.clean {
                         SetFocus(self.hwnd());
                     }
-                    SetWindowTextW(controls.clean, tr(w!("Cleaning…"), w!("清理中…")));
+                    SetWindowTextW(controls.clean, paint::clean_label(true));
                     EnableWindow(controls.clean, 0);
                 }
                 self.request_actions();
@@ -782,7 +782,7 @@ impl Popover {
         let margin = px(PANEL_MARGIN);
         let content_width = (rect.right - 2 * margin).max(0);
         let right = rect.right - margin;
-        let clean_width = px(tr(98, 82));
+        let clean_width = px(tr(72, 64));
         let close_size = px(CLOSE_SIZE);
         let icon_size = px(24);
         let search_top = px(104);
@@ -1258,12 +1258,7 @@ impl Controls {
         };
         set_text(self.summary, &summary);
         if update_clean_label {
-            let clean = if cleaning {
-                tr(w!("Cleaning…"), w!("清理中…"))
-            } else {
-                tr(w!("Clean memory"), w!("系统清理"))
-            };
-            unsafe { SetWindowTextW(self.clean, clean) };
+            unsafe { SetWindowTextW(self.clean, paint::clean_label(cleaning)) };
         }
         let feedback = snapshot.feedback.as_ref().map(Feedback::text).unwrap_or("");
         set_text(self.feedback, feedback);

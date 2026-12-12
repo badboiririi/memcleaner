@@ -68,7 +68,7 @@ fn settings_controls() -> [Control<'static>; 11] {
     [
         ([10, 11, 90, 12], STATIC_CLASS, LANGUAGE_LABEL, 0, tr("Language", "语言")),
         ([108, 8, 68, 54], COMBOBOX_CLASS, LANGUAGE, WS_TABSTOP | CBS_DROPDOWNLIST as u32, ""),
-        ([10, 34, 166, 14], BUTTON_CLASS, LOGIN_STARTUP, checkbox_style, tr("Start at sign-in (stay in tray)", "开机自动启动（登录后驻留托盘）")),
+        ([10, 34, 166, 14], BUTTON_CLASS, LOGIN_STARTUP, checkbox_style, tr("Start with Windows (tray only)", "开机自动启动（驻留托盘）")),
         ([10, 58, 166, 14], BUTTON_CLASS, ENABLED, checkbox_style, tr("Enable auto cleanup", "启用自动清理")),
         ([10, 83, 90, 12], STATIC_CLASS, THRESHOLD_LABEL, 0, tr("Memory threshold (%)", "内存阈值（%）")),
         ([108, 80, 68, 13], EDIT_CLASS, THRESHOLD, edit_style, ""),

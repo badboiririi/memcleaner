@@ -9,7 +9,7 @@ MemCleaner is a lightweight, open-source tray utility for Windows 11 x64. It sho
 ## Use MemCleaner
 
 - Open the downloaded EXE and approve the Windows administrator prompt. Click the tray icon to reopen the panel. Search the process list by name or PID.
-- Choose **Clean memory** in the panel or tray menu to run a cleanup and see the change in available memory.
+- Choose **Clean** in the panel to see the result there. From the tray menu, **Clean** runs in the background without opening the panel or bringing it to the front. Hover over the tray icon to see the result, including the change in available memory if measured.
 - Under **Settings**, you can change **Language**, enable **Auto cleanup**, or start MemCleaner when you sign in. Auto cleanup is off by default. When enabled with the defaults, it checks every 15 minutes and runs at 90% memory usage.
 - To end a process, choose **End**, then verify its name and PID. Save any open work in that application before confirming.
 - Closing the panel keeps MemCleaner in the tray. Choose **Exit** from the tray menu to quit.

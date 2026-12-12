@@ -53,16 +53,24 @@ pub struct RuntimeSnapshot {
     pub refresh_seq: u64,
 }
 
+impl RuntimeSnapshot {
+    pub fn can_clean(&self) -> bool {
+        !self.cleaning && !self.clean_pending && !self.updating
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Feedback {
     english: String,
     chinese: String,
     pub clean_launch_failed: bool,
+    #[serde(skip)]
+    pub show_in_tray: bool,
 }
 
 impl Feedback {
     fn new(english: impl Into<String>, chinese: impl Into<String>) -> Self {
-        Self { english: english.into(), chinese: chinese.into(), clean_launch_failed: false }
+        Self { english: english.into(), chinese: chinese.into(), clean_launch_failed: false, show_in_tray: false }
     }
 
     pub fn text(&self) -> &str {
@@ -153,6 +161,8 @@ impl RuntimeHandle {
         let request = self.shared.clean_requests.fetch_add(1, Ordering::AcqRel) + 1;
         if self.cmd_tx.send(WorkerCommand::TraySystemClean(request)).is_err() {
             self.shared.clean_requests.fetch_sub(1, Ordering::AcqRel);
+        } else {
+            self.shared.version.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -229,7 +239,9 @@ pub fn spawn_runtime() -> RuntimeHandle {
         .is_err()
     {
         if let Ok(mut shared) = shared.inner.lock() {
-            shared.snapshot.feedback = Some(Feedback::new("Memory monitor failed to start", "内存监控启动失败"));
+            let mut feedback = Feedback::new("Memory monitor failed to start", "内存监控启动失败");
+            feedback.show_in_tray = true;
+            shared.snapshot.feedback = Some(feedback);
         }
         stopped.store(true, Ordering::Release);
     }
@@ -262,7 +274,7 @@ fn monitor_loop(
             Ok(WorkerCommand::TraySystemClean(request_id)) => {
                 tray_clean_ack = tray_clean_ack.max(request_id);
                 state.clean_attempt_seq += 1;
-                if !state.cleaning && !state.updating {
+                if state.can_clean() {
                     clean_request = Some(CleanRequest::Manual);
                 }
                 changed = true;
@@ -298,7 +310,7 @@ fn monitor_loop(
                         }
                         PanelCommand::SystemClean => {
                             state.clean_attempt_seq += 1;
-                            if !state.cleaning && !state.updating {
+                            if state.can_clean() {
                                 clean_request = Some(CleanRequest::Manual);
                             } else {
                                 changed = true;
@@ -370,7 +382,7 @@ fn monitor_loop(
                 None => false,
             };
             last_system = Instant::now();
-            if auto_settings.enabled && !state.cleaning && !state.updating
+            if auto_settings.enabled && state.can_clean()
                 && clean_request.is_none() && last_system >= next_auto_check
             {
                 next_auto_check = last_system + auto_settings.interval();
@@ -384,7 +396,7 @@ fn monitor_loop(
         }
 
         if let Some(request) = clean_request {
-            debug_assert!(!state.cleaning);
+            debug_assert!(state.can_clean());
             let clean_tx = cmd_tx.clone();
             state.cleaning = thread::Builder::new().name("memfree-cleaner".into()).spawn(move || {
                 let before = sample_system();
@@ -395,7 +407,9 @@ fn monitor_loop(
                 let _ = clean_tx.send(WorkerCommand::CleanFinished(outcome, available_change));
             }).is_ok();
             state.manual_cleaning = state.cleaning && request == CleanRequest::Manual;
-            state.feedback = (!state.cleaning).then(|| clean_feedback(SystemCleanOutcome::LaunchFailed, None, false));
+            state.feedback = (!state.cleaning).then(|| {
+                clean_feedback(SystemCleanOutcome::LaunchFailed, None, request == CleanRequest::Automatic)
+            });
             changed = true;
         }
 
@@ -416,6 +430,7 @@ fn clean_feedback(outcome: SystemCleanOutcome, available_change: Option<i64>, au
     };
     let mut result = Feedback::new(english, chinese);
     result.clean_launch_failed = outcome == SystemCleanOutcome::LaunchFailed;
+    result.show_in_tray = true;
     if let Some(change) = available_change.filter(|_| matches!(outcome, SystemCleanOutcome::Completed | SystemCleanOutcome::Partial)) {
         let delta = format_signed_bytes(change);
         result.english = format!("{english} · Available {delta}");

@@ -40,6 +40,8 @@ use windows_sys::core::{PCWSTR, w};
 const WM_RUNTIME_UPDATE: u32 = WM_APP + 1;
 const WM_PANEL_EXITED: u32 = WM_APP + 2;
 const WM_OPEN_PANEL: u32 = WM_APP + 3;
+const SPINNER_INTERVAL_MS: u32 = 80;
+const TRAY_INTERVAL_MS: u32 = 4000;
 const ACTIVATION_WINDOW: PCWSTR = w!("MemFree.Activation");
 const TRAY_INSTANCE: &str = "Local\\MemFreeSingleInstance";
 const ELEVATION_INSTANCE: &str = "Local\\MemFreeElevation";
@@ -146,7 +148,7 @@ fn show_running_instance(open_panel: bool) {
         unsafe {
             MessageBoxW(
                 null_mut(),
-                tr(w!("Choose Open MemCleaner from the tray menu."), w!("请从托盘菜单选择「打开 MemCleaner」。")),
+                tr(w!("Choose Open from the tray menu."), w!("请从托盘菜单选择「打开」。")),
                 w!("MemCleaner"), MB_ICONINFORMATION,
             );
         }
@@ -199,6 +201,10 @@ fn create_activation_window() -> io::Result<HWND> {
     Ok(window)
 }
 
+fn poll_interval(panel_open: bool) -> u32 {
+    if panel_open { 500 } else { TRAY_INTERVAL_MS }
+}
+
 fn run_tray(runtime: &RuntimeHandle, show_on_start: bool, update_token: Option<&str>) -> Result<(), String> {
     let activation_window = create_activation_window().map_err(|error| format!("activation_window_failed={error}"))?;
     let (mut last_version, mut snapshot) = runtime.versioned_snapshot();
@@ -216,7 +222,7 @@ fn run_tray(runtime: &RuntimeHandle, show_on_start: bool, update_token: Option<&
         open_panel(&mut panel, runtime, tray.rect(), true, tray_thread);
     }
 
-    let mut interval = if panel.is_some() { 500 } else { 4000 };
+    let mut interval = poll_interval(panel.is_some());
     let mut timer = unsafe { SetTimer(null_mut(), 0, interval, None) };
     if timer == 0 {
         runtime.set_wakeup(0, 0);
@@ -227,6 +233,7 @@ fn run_tray(runtime: &RuntimeHandle, show_on_start: bool, update_token: Option<&
     }
 
     let mut last_theme_check = Instant::now();
+    let mut last_poll = last_theme_check;
     let mut message = MSG::default();
     let result = 'messages: loop {
         let received = unsafe { GetMessageW(&mut message, null_mut(), 0, 0) };
@@ -235,6 +242,13 @@ fn run_tray(runtime: &RuntimeHandle, show_on_start: bool, update_token: Option<&
         }
         if received == 0 {
             break Ok(());
+        }
+        let tick = message.hwnd.is_null() && message.message == WM_TIMER && message.wParam == timer;
+        if tick && snapshot.cleaning && runtime.version() == last_version {
+            tray.animate();
+            if last_poll.elapsed() < Duration::from_millis(poll_interval(panel.is_some()).into()) {
+                continue;
+            }
         }
         if let Some(update) = runtime.take_update() {
             match update.start() {
@@ -246,22 +260,20 @@ fn run_tray(runtime: &RuntimeHandle, show_on_start: bool, update_token: Option<&
             }
         }
 
-        let mut check_panel = false;
         let mut sync_state = false;
-        let mut check_theme = false;
 
         if message.hwnd == activation_window && message.message == WM_OPEN_PANEL {
             reap_panel(&mut panel);
             open_panel(&mut panel, runtime, tray.rect(), true, tray_thread);
             sync_state = true;
-        } else if message.hwnd.is_null() && message.message == WM_TIMER && message.wParam == timer {
-            check_panel = true;
+        } else if tick {
+            last_poll = Instant::now();
+            reap_panel(&mut panel);
             sync_state = true;
-            check_theme = true;
         } else if message.hwnd.is_null() && message.message == WM_RUNTIME_UPDATE {
             sync_state = true;
         } else if message.hwnd.is_null() && message.message == WM_PANEL_EXITED {
-            check_panel = true;
+            reap_panel(&mut panel);
         } else {
             unsafe {
                 TranslateMessage(&message);
@@ -269,11 +281,7 @@ fn run_tray(runtime: &RuntimeHandle, show_on_start: bool, update_token: Option<&
             }
         }
 
-        if check_panel {
-            reap_panel(&mut panel);
-        }
-
-        if let Some(action) = tray.action(&message) {
+        if let Some(action) = tray.action(&message, snapshot.can_clean()) {
             reap_panel(&mut panel);
             match action {
                 TrayAction::TogglePopover(rect) => {
@@ -294,18 +302,16 @@ fn run_tray(runtime: &RuntimeHandle, show_on_start: bool, update_token: Option<&
                 }
                 TrayAction::SystemClean => {
                     runtime.request_system_clean();
-                    open_panel(&mut panel, runtime, tray.rect(), false, tray_thread);
                 }
                 TrayAction::Quit => break 'messages Ok(()),
             }
             sync_state = true;
         }
 
-        let theme_due = check_theme && last_theme_check.elapsed() >= Duration::from_secs(4);
+        let theme_due = tick && last_theme_check.elapsed() >= Duration::from_millis(TRAY_INTERVAL_MS.into());
         if theme_due {
             taskbar_dark = system_taskbar_is_dark();
             last_theme_check = Instant::now();
-            sync_state = true;
         }
 
         if sync_state {
@@ -321,7 +327,7 @@ fn run_tray(runtime: &RuntimeHandle, show_on_start: bool, update_token: Option<&
             }
         }
 
-        let next_interval = if panel.is_some() { 500 } else { 4000 };
+        let next_interval = if snapshot.cleaning { SPINNER_INTERVAL_MS } else { poll_interval(panel.is_some()) };
         if next_interval != interval {
             let next_timer = unsafe { SetTimer(null_mut(), timer, next_interval, None) };
             if next_timer == 0 {
@@ -383,7 +389,7 @@ fn open_panel(
 
 fn update_tray(tray: &mut TrayController, snapshot: &RuntimeSnapshot, dark: bool) {
     let system = &snapshot.system;
-    let (pct, tooltip) = if snapshot.system_sample_ok {
+    let (pct, mut tooltip) = if snapshot.system_sample_ok {
         let pct = system.physical_used_pct();
         let pressure = match system.pressure() {
             PressureLevel::Normal => tr("Normal", "正常"),
@@ -401,6 +407,10 @@ fn update_tray(tray: &mut TrayController, snapshot: &RuntimeSnapshot, dark: bool
     } else {
         (0, tr("MemCleaner · Memory data unavailable", "MemCleaner · 内存采集不可用").to_string())
     };
+    if !snapshot.cleaning && let Some(feedback) = snapshot.feedback.as_ref().filter(|f| f.show_in_tray) {
+        tooltip.push('\n');
+        tooltip.push_str(feedback.text());
+    }
     tray.update(pct, dark, &tooltip, snapshot.cleaning);
 }
 

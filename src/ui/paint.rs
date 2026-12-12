@@ -77,6 +77,10 @@ pub(super) fn chrome(
     }
 }
 
+pub(super) fn clean_label(cleaning: bool) -> PCWSTR {
+    if cleaning { tr(w!("Cleaning"), w!("清理中")) } else { tr(w!("Clean"), w!("清理")) }
+}
+
 pub(super) fn button(item: &DRAWITEMSTRUCT, face: ButtonFace, dpi: u32, font: HFONT) {
     let dc = item.hDC;
     let mut rect = item.rcItem;
@@ -123,8 +127,7 @@ pub(super) fn button(item: &DRAWITEMSTRUCT, face: ButtonFace, dpi: u32, font: HF
             ButtonFace::Settings(_) => Some(tr(w!("Settings"), w!("设置"))),
             ButtonFace::Help(_) => Some(tr(w!("Help"), w!("帮助"))),
             ButtonFace::End => Some(tr(w!("End"), w!("结束"))),
-            ButtonFace::Clean(false) => Some(tr(w!("Clean memory"), w!("系统清理"))),
-            ButtonFace::Clean(true) => Some(tr(w!("Cleaning…"), w!("清理中…"))),
+            ButtonFace::Clean(cleaning) => Some(clean_label(cleaning)),
             _ => None,
         };
         if let Some(label) = label {

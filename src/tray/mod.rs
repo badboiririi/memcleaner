@@ -1,5 +1,6 @@
 use crate::config::Language;
 use crate::model::PressureLevel;
+use std::f32::consts::TAU;
 use std::io;
 use std::mem::{replace, size_of};
 use std::ptr::{null, null_mut};
@@ -28,6 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::core::{PCWSTR, w};
 
 const ICON_SIZE: usize = 32;
+const SPINNER_FRAMES: u8 = 12;
 const TRAY_ICON_ID: u32 = 2;
 const TRAY_WINDOW_CLASS: PCWSTR = w!("tray_icon_app");
 const WM_TRAY_ICON: u32 = WM_APP + 4;
@@ -92,8 +94,8 @@ pub struct TrayController {
     menu: HMENU,
     language: Language,
     last_icon: (u8, bool),
+    spinner: Option<u8>,
     last_tooltip: String,
-    cleaning: bool,
 }
 
 impl TrayController {
@@ -109,11 +111,11 @@ impl TrayController {
             menu: null_mut(),
             language: Language::current(),
             last_icon: (initial_pct, initial_dark),
+            spinner: None,
             last_tooltip: String::new(),
-            cleaning: false,
         };
         tray.menu = create_tray_menu(tray.language)?;
-        tray.icon.hIcon = render_percentage_icon(initial_pct, initial_dark)?;
+        tray.icon.hIcon = render_icon(initial_pct, initial_dark, None)?;
         tray.set_tooltip(&format!("MemCleaner · {initial_pct}%"));
         tray.register_icon();
         Ok(tray)
@@ -124,32 +126,33 @@ impl TrayController {
         if language != self.language && let Ok(menu) = create_tray_menu(language) {
             unsafe { DestroyMenu(replace(&mut self.menu, menu)) };
             self.language = language;
-            self.cleaning = false;
         }
-        let mut flags = 0;
+        self.publish(pct, dark, cleaning.then_some(self.spinner.unwrap_or(0)), Some(tooltip));
+    }
+
+    pub fn animate(&mut self) {
+        let Some(frame) = self.spinner else { return };
+        let (pct, dark) = self.last_icon;
+        self.publish(pct, dark, Some((frame + 1) % SPINNER_FRAMES), None);
+    }
+
+    fn publish(&mut self, pct: u8, dark: bool, frame: Option<u8>, tooltip: Option<&str>) {
         let mut previous = null_mut();
-        if self.last_icon != (pct, dark) {
-            if let Ok(icon) = render_percentage_icon(pct, dark) {
-                previous = replace(&mut self.icon.hIcon, icon);
-                self.last_icon = (pct, dark);
-                flags |= NIF_ICON;
-            }
+        if (self.last_icon != (pct, dark) || self.spinner != frame)
+            && let Ok(icon) = render_icon(pct, dark, frame)
+        {
+            previous = replace(&mut self.icon.hIcon, icon);
+            self.last_icon = (pct, dark);
+            self.spinner = frame;
+            self.icon.uFlags |= NIF_ICON;
         }
-        if self.last_tooltip != tooltip {
+        if let Some(tooltip) = tooltip && self.last_tooltip != tooltip {
             self.set_tooltip(tooltip);
-            flags |= NIF_TIP;
+            self.icon.uFlags |= NIF_TIP;
         }
-        if flags != 0 {
-            self.icon.uFlags = flags;
-            unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.icon) };
-        }
+        self.notify(NIM_MODIFY);
         if !previous.is_null() {
             unsafe { DestroyIcon(previous) };
-        }
-        if self.cleaning != cleaning {
-            let flags = if cleaning { MF_DISABLED } else { MF_ENABLED };
-            unsafe { EnableMenuItem(self.menu, CLEAN as u32, flags) };
-            self.cleaning = cleaning;
         }
     }
 
@@ -164,7 +167,7 @@ impl TrayController {
         (unsafe { Shell_NotifyIconGetRect(&id, &mut rect) } == S_OK).then_some(rect)
     }
 
-    pub fn action(&mut self, message: &MSG) -> Option<TrayAction> {
+    pub fn action(&mut self, message: &MSG, can_clean: bool) -> Option<TrayAction> {
         if RESTORE_TRAY_ICON.swap(false, Ordering::Relaxed) {
             self.register_icon();
         }
@@ -175,6 +178,8 @@ impl TrayController {
             WM_TRAY_LEFT_CLICK => self.rect().map(TrayAction::TogglePopover),
             WM_TRAY_RIGHT_CLICK => {
                 self.rect()?;
+                let flags = if can_clean { MF_ENABLED } else { MF_DISABLED };
+                unsafe { EnableMenuItem(self.menu, CLEAN as u32, flags) };
                 self.show_menu(message.wParam as i32, message.lParam as i32)
             }
             _ => None,
@@ -193,7 +198,13 @@ impl TrayController {
 
     fn register_icon(&mut self) {
         self.icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        unsafe { Shell_NotifyIconW(NIM_ADD, &self.icon) };
+        self.notify(NIM_ADD);
+    }
+
+    fn notify(&mut self, action: u32) {
+        if self.icon.uFlags != 0 && unsafe { Shell_NotifyIconW(action, &self.icon) } != 0 {
+            self.icon.uFlags = 0;
+        }
     }
 
     fn show_menu(&self, x: i32, y: i32) -> Option<TrayAction> {
@@ -290,8 +301,8 @@ fn create_tray_menu(language: Language) -> io::Result<HMENU> {
         return Err(io::Error::last_os_error());
     }
     let added = unsafe {
-        AppendMenuW(menu, MF_STRING, OPEN as usize, language.choose(w!("Open MemCleaner"), w!("打开 MemCleaner"))) != 0
-            && AppendMenuW(menu, MF_STRING, CLEAN as usize, language.choose(w!("Clean memory"), w!("系统清理"))) != 0
+        AppendMenuW(menu, MF_STRING, OPEN as usize, language.choose(w!("Open"), w!("打开"))) != 0
+            && AppendMenuW(menu, MF_STRING, CLEAN as usize, language.choose(w!("Clean"), w!("清理"))) != 0
             && AppendMenuW(menu, MF_SEPARATOR, 0, null()) != 0
             && AppendMenuW(menu, MF_STRING, QUIT as usize, language.choose(w!("Exit"), w!("退出"))) != 0
     };
@@ -303,10 +314,8 @@ fn create_tray_menu(language: Language) -> io::Result<HMENU> {
     Ok(menu)
 }
 
-fn render_percentage_icon(pct: u8, dark_taskbar: bool) -> io::Result<HICON> {
+fn render_icon(pct: u8, dark_taskbar: bool, frame: Option<u8>) -> io::Result<HICON> {
     let clamped = pct.min(100);
-    let mut rgba = [0u8; ICON_SIZE * ICON_SIZE * 4];
-
     let (bg, border, fg, bar_fill, track) = match (PressureLevel::from_percent(clamped), dark_taskbar) {
         (PressureLevel::High, true) => (
             [0xDCu8, 0x26, 0x26, 0xFF],
@@ -352,39 +361,20 @@ fn render_percentage_icon(pct: u8, dark_taskbar: bool) -> io::Result<HICON> {
         ),
     };
 
+    let mut rgba = [0u8; ICON_SIZE * ICON_SIZE * 4];
     for y in 0..ICON_SIZE {
         for x in 0..ICON_SIZE {
             let corner_dist =
                 rounded_box_sdf(x as f32 + 0.5, y as f32 + 0.5, 16.0, 16.0, 14.5, 6.0);
             if corner_dist <= 0.0 {
-                let color = if corner_dist > -1.3 { border } else { bg };
-                put_pixel(&mut rgba, x, y, color);
+                put_pixel(&mut rgba, x, y, if corner_dist > -1.3 { border } else { bg });
             }
         }
     }
 
-    let bar_x0 = 5usize;
-    let bar_x1 = 27usize;
-    let bar_w = bar_x1 - bar_x0;
-    let fill_w = ((bar_w as f32) * (clamped as f32 / 100.0)).round() as usize;
-    for y in 24..27 {
-        for x in bar_x0..bar_x1 {
-            let color = if x - bar_x0 < fill_w { bar_fill } else { track };
-            blend_pixel(&mut rgba, x, y, color);
-        }
-    }
-
-    if clamped >= 100 {
-        draw_digit_3x5(&mut rgba, 1, 5, 8, 2, fg);
-        draw_digit_3x5(&mut rgba, 0, 13, 8, 2, fg);
-        draw_digit_3x5(&mut rgba, 0, 21, 8, 2, fg);
-    } else if clamped >= 10 {
-        let tens = clamped / 10;
-        let ones = clamped % 10;
-        draw_digit_5x7(&mut rgba, tens, 5, 7, 2, fg);
-        draw_digit_5x7(&mut rgba, ones, 17, 7, 2, fg);
-    } else {
-        draw_digit_5x7(&mut rgba, clamped, 11, 7, 2, fg);
+    match frame {
+        Some(frame) => draw_spinner(&mut rgba, frame, fg, track),
+        None => draw_percentage(&mut rgba, clamped, fg, bar_fill, track),
     }
 
     let mut mask = [0u8; ICON_SIZE * ICON_SIZE];
@@ -399,6 +389,57 @@ fn render_percentage_icon(pct: u8, dark_taskbar: bool) -> io::Result<HICON> {
         return Err(io::Error::last_os_error());
     }
     Ok(icon)
+}
+
+fn draw_percentage(rgba: &mut [u8], pct: u8, fg: [u8; 4], bar_fill: [u8; 4], track: [u8; 4]) {
+    let bar_x0 = 5usize;
+    let bar_x1 = 27usize;
+    let bar_w = bar_x1 - bar_x0;
+    let fill_w = ((bar_w as f32) * (pct as f32 / 100.0)).round() as usize;
+    for y in 24..27 {
+        for x in bar_x0..bar_x1 {
+            let color = if x - bar_x0 < fill_w { bar_fill } else { track };
+            blend_pixel(rgba, x, y, color);
+        }
+    }
+
+    if pct == 100 {
+        draw_digit_3x5(rgba, 1, 5, 8, 2, fg);
+        draw_digit_3x5(rgba, 0, 13, 8, 2, fg);
+        draw_digit_3x5(rgba, 0, 21, 8, 2, fg);
+    } else if pct >= 10 {
+        draw_digit_5x7(rgba, pct / 10, 5, 7, 2, fg);
+        draw_digit_5x7(rgba, pct % 10, 17, 7, 2, fg);
+    } else {
+        draw_digit_5x7(rgba, pct, 11, 7, 2, fg);
+    }
+}
+
+fn draw_spinner(rgba: &mut [u8], frame: u8, fg: [u8; 4], track: [u8; 4]) {
+    const RADIUS: f32 = 9.5;
+    const THICKNESS: f32 = 1.25;
+    const ARC: f32 = 0.72;
+    debug_assert!(frame < SPINNER_FRAMES);
+    let start = frame as f32 / SPINNER_FRAMES as f32 * TAU;
+    for y in 0..ICON_SIZE {
+        for x in 0..ICON_SIZE {
+            let dx = x as f32 + 0.5 - 16.0;
+            let dy = y as f32 + 0.5 - 16.0;
+            let distance = (dx * dx + dy * dy).sqrt();
+            let edge = (THICKNESS - (distance - RADIUS).abs()).clamp(0.0, 1.0);
+            if edge == 0.0 {
+                continue;
+            }
+            let progress = (dy.atan2(dx) - start).rem_euclid(TAU) / TAU;
+            let (mut color, strength) = if progress < ARC {
+                (fg, 0.18 + 0.82 * progress / ARC)
+            } else {
+                (track, 1.0)
+            };
+            color[3] = (color[3] as f32 * strength * edge) as u8;
+            blend_pixel(rgba, x, y, color);
+        }
+    }
 }
 
 fn rounded_box_sdf(px: f32, py: f32, cx: f32, cy: f32, half: f32, radius: f32) -> f32 {
