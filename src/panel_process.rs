@@ -31,24 +31,26 @@ pub struct PanelProcess {
 }
 
 impl PanelProcess {
-    pub fn start(
-        runtime: &RuntimeHandle,
-        anchor: Option<RECT>,
-        standalone: bool,
-        notify_thread: u32,
-        exit_message: u32,
-    ) -> io::Result<Self> {
+    pub fn launch(anchor: Option<RECT>, standalone: bool) -> io::Result<Child> {
         let mut command = Command::new(std::env::current_exe()?);
         command.arg(PANEL_ARG).arg(if standalone { "show" } else { "tray" });
         if let Some(rect) = anchor.filter(|rect| rect.left < rect.right && rect.top < rect.bottom) {
             command.args([rect.left, rect.top, rect.right, rect.bottom].map(|coordinate| coordinate.to_string()));
         }
-        let child = command
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?;
+            .spawn()
+    }
+
+    pub fn connect(
+        child: Child,
+        runtime: &RuntimeHandle,
+        notify_thread: u32,
+        exit_message: u32,
+    ) -> io::Result<Self> {
         let pid = child.id();
         let session = runtime.attach_panel(pid);
         let (updates, pending) = mpsc::sync_channel(1);

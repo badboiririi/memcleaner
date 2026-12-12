@@ -21,6 +21,7 @@ use std::fs;
 use std::io;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
+use std::process::Child;
 use std::ptr::{null, null_mut};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -218,8 +219,9 @@ fn run_tray(runtime: &RuntimeHandle, show_on_start: bool, update_token: Option<&
     let tray_thread = unsafe { GetCurrentThreadId() };
     runtime.set_wakeup(tray_thread, WM_RUNTIME_UPDATE);
     let mut panel = None;
+    let mut prepared = None;
     if show_on_start {
-        open_panel(&mut panel, runtime, tray.rect(), true, tray_thread);
+        open_panel(&mut panel, runtime, tray.rect(), true, tray_thread, None);
     }
 
     let mut interval = poll_interval(panel.is_some());
@@ -263,10 +265,12 @@ fn run_tray(runtime: &RuntimeHandle, show_on_start: bool, update_token: Option<&
         let mut sync_state = false;
 
         if message.hwnd == activation_window && message.message == WM_OPEN_PANEL {
+            prepared = None;
             reap_panel(&mut panel);
-            open_panel(&mut panel, runtime, tray.rect(), true, tray_thread);
+            open_panel(&mut panel, runtime, tray.rect(), true, tray_thread, None);
             sync_state = true;
         } else if tick {
+            prepared = None;
             last_poll = Instant::now();
             reap_panel(&mut panel);
             sync_state = true;
@@ -283,7 +287,13 @@ fn run_tray(runtime: &RuntimeHandle, show_on_start: bool, update_token: Option<&
 
         if let Some(action) = tray.action(&message, snapshot.can_clean()) {
             reap_panel(&mut panel);
+            let pending = prepared.take();
             match action {
+                TrayAction::PreparePopover(rect) => {
+                    if panel.is_none() && !snapshot.cleaning {
+                        prepared = PanelProcess::launch(Some(rect), false).ok();
+                    }
+                }
                 TrayAction::TogglePopover(rect) => {
                     if let Some(open) = panel.as_mut().filter(|open| !open.is_closing()) {
                         open.close();
@@ -294,11 +304,12 @@ fn run_tray(runtime: &RuntimeHandle, show_on_start: bool, update_token: Option<&
                             Some(rect),
                             false,
                             tray_thread,
+                            pending,
                         );
                     }
                 }
                 TrayAction::OpenPopover => {
-                    open_panel(&mut panel, runtime, tray.rect(), false, tray_thread);
+                    open_panel(&mut panel, runtime, tray.rect(), false, tray_thread, None);
                 }
                 TrayAction::SystemClean => {
                     runtime.request_system_clean();
@@ -327,7 +338,11 @@ fn run_tray(runtime: &RuntimeHandle, show_on_start: bool, update_token: Option<&
             }
         }
 
-        let next_interval = if snapshot.cleaning { SPINNER_INTERVAL_MS } else { poll_interval(panel.is_some()) };
+        let next_interval = if snapshot.cleaning {
+            SPINNER_INTERVAL_MS
+        } else {
+            poll_interval(panel.is_some() || prepared.is_some())
+        };
         if next_interval != interval {
             let next_timer = unsafe { SetTimer(null_mut(), timer, next_interval, None) };
             if next_timer == 0 {
@@ -371,13 +386,19 @@ fn open_panel(
     anchor: Option<RECT>,
     standalone: bool,
     tray_thread: u32,
+    prepared: Option<Child>,
 ) {
     if let Some(open) = panel.as_ref().filter(|open| !open.is_closing()) {
         open.focus();
         return;
     }
     *panel = None;
-    match PanelProcess::start(runtime, anchor, standalone, tray_thread, WM_PANEL_EXITED) {
+    let launch = if let Some(mut child) = prepared && matches!(child.try_wait(), Ok(None)) {
+        Ok(child)
+    } else {
+        PanelProcess::launch(anchor, standalone)
+    };
+    match launch.and_then(|child| PanelProcess::connect(child, runtime, tray_thread, WM_PANEL_EXITED)) {
         Ok(open) => {
             *panel = Some(open);
         }

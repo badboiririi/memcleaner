@@ -11,6 +11,7 @@ use crate::config::tr;
 use crate::panel_process::{read_messages, stop_window_flash, write_messages};
 use crate::runtime::RuntimeSnapshot;
 use popover::{Popover, SNAPSHOT_READY, window_proc};
+use sampler::ProcessSampler;
 use std::ffi::c_void;
 use std::io;
 use std::mem::{size_of, transmute};
@@ -21,7 +22,7 @@ use std::thread;
 use windows_sys::Win32::Foundation::{FreeLibrary, HINSTANCE, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     COLOR_WINDOW, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
-    MONITORINFO, MonitorFromRect, MonitorFromWindow, UpdateWindow,
+    MONITORINFO, MonitorFromRect, MonitorFromWindow, RDW_ALLCHILDREN, RDW_UPDATENOW, RedrawWindow,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Controls::{
@@ -43,17 +44,25 @@ const PANEL_WIDTH: i32 = 320;
 const PANEL_HEIGHT: i32 = 540;
 
 pub fn run_panel(standalone: bool, anchor: Option<RECT>) -> io::Result<()> {
-    let (commands, outgoing) = mpsc::channel();
     let instance = unsafe { GetModuleHandleW(null()) };
     if instance.is_null() {
         return Err(io::Error::last_os_error());
     }
     register_panel_class(instance)?;
 
+    let mut updates = read_messages::<RuntimeSnapshot>(io::stdin());
+    let Some(initial) = updates.next().transpose()? else {
+        if standalone {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "panel initial snapshot unavailable"));
+        }
+        return Ok(());
+    };
+    let sampler = ProcessSampler::start(initial.tray_pid, initial.cleaning || initial.clean_pending)?;
+    let (commands, outgoing) = mpsc::channel();
     let work = monitor_work_area(anchor.as_ref());
     let style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     let ex_style = if standalone { WS_EX_APPWINDOW } else { WS_EX_TOOLWINDOW };
-    let panel = Rc::new(Popover::new(commands));
+    let panel = Rc::new(Popover::new(commands, sampler));
     let hwnd = unsafe {
         CreateWindowExW(
             ex_style,
@@ -78,16 +87,15 @@ pub fn run_panel(standalone: bool, anchor: Option<RECT>) -> io::Result<()> {
     let result = (|| {
         place_panel(hwnd, anchor, work)?;
         panel.create_controls(instance)?;
-        let mut updates = read_messages::<RuntimeSnapshot>(io::stdin());
-        let initial = updates.next().transpose()?.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::UnexpectedEof, "panel initial snapshot unavailable")
-        })?;
-        let tray_pid = initial.tray_pid;
-        if tray_pid == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "panel tray pid unavailable"));
-        }
         panel.apply_initial(&initial);
         drop(initial);
+        unsafe {
+            ShowWindow(hwnd, SW_SHOW);
+            if SetForegroundWindow(hwnd) == 0 {
+                stop_window_flash(hwnd);
+            }
+            RedrawWindow(hwnd, null(), null_mut(), RDW_ALLCHILDREN | RDW_UPDATENOW);
+        }
         let window = hwnd as usize;
         let pending = panel.pending_snapshots();
         thread::Builder::new().name("memfree-panel-receiver".into()).spawn(move || {
@@ -105,7 +113,6 @@ pub fn run_panel(standalone: bool, anchor: Option<RECT>) -> io::Result<()> {
         command_writer = Some(thread::Builder::new().name("memfree-panel-sender".into()).spawn(move || {
             let _ = write_messages(io::stdout().lock(), outgoing);
         })?);
-        panel.start_sampler(tray_pid)?;
         panel_message_loop(&panel)
     })();
     panel.stop_sampler();
@@ -123,13 +130,6 @@ pub fn run_panel(standalone: bool, anchor: Option<RECT>) -> io::Result<()> {
 
 fn panel_message_loop(panel: &Popover) -> io::Result<()> {
     let hwnd = panel.hwnd();
-    unsafe {
-        ShowWindow(hwnd, SW_SHOW);
-        if SetForegroundWindow(hwnd) == 0 {
-            stop_window_flash(hwnd);
-        }
-        UpdateWindow(hwnd);
-    }
     panel.ask_install_stats();
     let mut message = MSG::default();
     loop {

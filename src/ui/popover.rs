@@ -25,8 +25,9 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, COLOR_3DLIGHT, COLOR_BTNFACE, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateFontIndirectW,
     DEFAULT_GUI_FONT, DeleteObject, EndPaint, FrameRect, GetDC, GetStockObject, GetSysColor,
-    GetSysColorBrush, GetTextMetricsW, HDC, HFONT, InvalidateRect, PAINTSTRUCT, ReleaseDC, ScreenToClient,
-    SelectObject, SetBkColor, SetTextColor, TEXTMETRICW,
+    GetSysColorBrush, GetTextMetricsW, HDC, HFONT, InvalidateRect, PAINTSTRUCT, RDW_ALLCHILDREN,
+    RDW_ERASE, RDW_INVALIDATE, RedrawWindow, ReleaseDC, ScreenToClient, SelectObject, SetBkColor,
+    SetTextColor, TEXTMETRICW,
 };
 use windows_sys::Win32::UI::Accessibility::{MSAA_MENU_SIG, MSAAMENUINFO};
 use windows_sys::Win32::UI::Controls::{
@@ -35,7 +36,7 @@ use windows_sys::Win32::UI::Controls::{
     LVIF_IMAGE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_ENSUREVISIBLE, LVM_GETNEXTITEM,
     LVM_INSERTCOLUMNW, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST,
     LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVM_SETUNICODEFORMAT, LVN_ENDSCROLL, LVN_GETDISPINFOW,
-    LVNI_SELECTED, LVS_EX_FULLROWSELECT, LVS_NOSORTHEADER, LVS_OWNERDATA, LVS_REPORT,
+    LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_NOSORTHEADER, LVS_OWNERDATA, LVS_REPORT,
     LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL,
     LVSIL_SMALL, MEASUREITEMSTRUCT, NMHDR, NMLVDISPINFOW, ODT_MENU, WC_LISTVIEWW, WM_MOUSELEAVE,
 };
@@ -125,12 +126,12 @@ pub(super) struct Popover {
 }
 
 impl Popover {
-    pub(super) fn new(commands: Sender<PanelCommand>) -> Self {
+    pub(super) fn new(commands: Sender<PanelCommand>, sampler: ProcessSampler) -> Self {
         Self {
             commands,
             snapshots: Arc::new(Mutex::new(None)),
             last_snapshot: RefCell::new(None),
-            sampler: ProcessSampler::new(),
+            sampler,
             hwnd: Cell::new(null_mut()),
             controls: Cell::new(None),
             rows: RefCell::new(Rows {
@@ -202,10 +203,6 @@ impl Popover {
         self.snapshots.clone()
     }
 
-    pub(super) fn start_sampler(&self, tray_pid: u32) -> io::Result<()> {
-        self.sampler.start(self.hwnd(), tray_pid, self.cleaning.get())
-    }
-
     pub(super) fn stop_sampler(&self) {
         self.sampler.signal_shutdown();
     }
@@ -233,8 +230,8 @@ impl Popover {
         let Some(controls) = self.controls.get() else { return };
         self.last_refresh_seq.set(snapshot.refresh_seq);
         self.apply_snapshot(controls, snapshot, false);
-        self.update_footer(controls, false);
         self.layout(controls, false);
+        self.refresh_processes(controls, false);
     }
 
     pub(super) fn handle_list_enter(&self, message: &MSG) -> bool {
@@ -266,14 +263,18 @@ impl Popover {
         self.apply_snapshot(controls, snapshot, true);
     }
 
-    fn refresh_processes(&self) {
-        let Some(controls) = self.controls.get() else { return };
-        let Some(sample) = self.sampler.take_pending() else { return };
+    fn refresh_processes(&self, controls: Controls, live: bool) {
+        let Some(sample) = self.sampler.take_pending(self.hwnd()) else {
+            if !live {
+                self.update_footer(controls, false);
+            }
+            return;
+        };
         let was_sampled = self.process_sampled.replace(true);
         let was_ok = self.process_sample_ok.replace(sample.ok);
         let unchanged = was_sampled && was_ok == sample.ok && self.rows.borrow().processes == sample.processes;
         if !unchanged {
-            self.update_rows(controls, Some(sample.processes), false, true);
+            self.update_rows(controls, Some(sample.processes), false, live);
         }
     }
 
@@ -426,7 +427,7 @@ impl Popover {
     ) {
         let query = read_text(controls.search);
         let was_empty = self.rows.borrow().len() == 0;
-        let selected = if search_changed {
+        let selected = if search_changed || was_empty {
             None
         } else {
             selected_row(controls.list)
@@ -450,7 +451,9 @@ impl Popover {
         };
         unsafe {
             SendMessageW(controls.list, WM_SETREDRAW, 0, 0);
-            SendMessageW(controls.list, LVM_SETITEMSTATE, usize::MAX, &state as *const _ as LPARAM);
+            if !was_empty {
+                SendMessageW(controls.list, LVM_SETITEMSTATE, usize::MAX, &state as *const _ as LPARAM);
+            }
             SendMessageW(
                 controls.list,
                 LVM_SETITEMCOUNT,
@@ -465,15 +468,18 @@ impl Popover {
                 SendMessageW(controls.list, LVM_ENSUREVISIBLE, 0, 0);
             }
             SendMessageW(controls.list, WM_SETREDRAW, 1, 0);
+            if was_empty && count != 0 {
+                controls.fit_list_height();
+            }
             if live {
                 InvalidateRect(controls.list, null(), 1);
             }
             ShowWindow(controls.clear, if query.is_empty() { SW_HIDE } else { SW_SHOWNA });
         }
-        if live && was_empty && count != 0 {
-            self.layout(controls, true);
-        }
         self.update_footer(controls, live);
+        if !live {
+            self.update_actions(controls);
+        }
     }
 
     fn update_footer(&self, controls: Controls, defer_actions: bool) {
@@ -482,7 +488,7 @@ impl Popover {
         let mut status = if !self.process_sample_ok.get() {
             tr("Process data unavailable", "进程采集失败").to_owned()
         } else if !self.process_sampled.get() {
-            tr("No process data yet", "暂无进程数据").to_owned()
+            tr("Loading processes…", "正在加载进程…").to_owned()
         } else if rows.filtered.is_some() && count == 0 {
             tr("No matching processes", "未找到匹配的进程").to_owned()
         } else if rows.filtered.is_some() {
@@ -840,7 +846,7 @@ impl Popover {
             SendMessageW(controls.list, LVM_SETCOLUMNWIDTH, 1, memory_width as LPARAM);
             SendMessageW(controls.list, LVM_SETCOLUMNWIDTH, ACTION_COLUMN as WPARAM, action_width as LPARAM);
             if defer_actions {
-                InvalidateRect(self.hwnd(), null(), 1);
+                RedrawWindow(self.hwnd(), null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
             }
         }
         if defer_actions {
@@ -997,7 +1003,7 @@ pub(super) unsafe extern "system" fn window_proc(
     if let Some(controls) = panel.controls.get() {
         match message {
             SNAPSHOT_READY => panel.refresh_pending(),
-            PROCESSES_READY => panel.refresh_processes(),
+            PROCESSES_READY => panel.refresh_processes(controls, true),
             UPDATE_READY => {
                 if let Some(release) = panel.updates.show_result(hwnd) {
                     let _ = panel.commands.send(PanelCommand::InstallUpdate(release));
@@ -1005,6 +1011,9 @@ pub(super) unsafe extern "system" fn window_proc(
             }
             LANGUAGE_CHANGED => {
                 controls.relabel();
+                for (index, column) in Controls::columns().into_iter().enumerate() {
+                    unsafe { SendMessageW(controls.list, LVM_SETCOLUMNW, index, &raw const column as LPARAM) };
+                }
                 if let Some(snapshot) = panel.last_snapshot.borrow().as_ref() {
                     controls.set_snapshot_text(snapshot, panel.cleaning.get(), true);
                 }
@@ -1221,7 +1230,8 @@ impl Controls {
 
         unsafe {
             SendMessageW(controls.list, LVM_SETUNICODEFORMAT, 1, 0);
-            SendMessageW(controls.list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT as LPARAM);
+            let styles = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
+            SendMessageW(controls.list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, styles as LPARAM);
             for (index, column) in Self::columns().into_iter().enumerate() {
                 if SendMessageW(controls.list, LVM_INSERTCOLUMNW, index, &raw const column as LPARAM) == -1 {
                     return Err(io::Error::other("Could not create process list columns"));
@@ -1230,6 +1240,21 @@ impl Controls {
         }
         controls.relabel();
         Ok(controls)
+    }
+
+    fn fit_list_height(self) {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(self.list, &mut rect) } == 0 {
+            return;
+        }
+        let height = rect.bottom - rect.top;
+        let fitted = whole_rows_height(self.list, height);
+        if fitted != height {
+            unsafe {
+                SetWindowPos(self.list, null_mut(), 0, 0, rect.right - rect.left, fitted,
+                    SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
+            }
+        }
     }
 
     fn columns() -> [LVCOLUMNW; 3] {
@@ -1278,9 +1303,6 @@ impl Controls {
             }
             let placeholder = tr(w!("Search processes"), w!("搜索进程"));
             SendMessageW(self.search, EM_SETCUEBANNER, 1, placeholder as LPARAM);
-            for (index, column) in Self::columns().into_iter().enumerate() {
-                SendMessageW(self.list, LVM_SETCOLUMNW, index, &raw const column as LPARAM);
-            }
         }
     }
 }
@@ -1318,7 +1340,7 @@ pub(super) fn font_metrics(hwnd: HWND, font: HFONT) -> Option<TEXTMETRICW> {
 }
 
 fn place(control: HWND, x: i32, y: i32, width: i32, height: i32) {
-    unsafe { MoveWindow(control, x, y, width.max(0), height.max(0), 1) };
+    unsafe { MoveWindow(control, x, y, width.max(0), height.max(0), 0) };
 }
 
 pub(super) fn to_wide(text: &str) -> Vec<u16> {

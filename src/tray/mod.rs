@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, HICON, HMENU, MF_DISABLED, MF_ENABLED, MF_SEPARATOR, MF_STRING, MSG,
     MSGFLT_ALLOW, PostMessageW, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW,
     SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TrackPopupMenu, WM_APP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED,
+    TrackPopupMenu, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED,
 };
 use windows_sys::core::{PCWSTR, w};
@@ -35,6 +35,7 @@ const TRAY_WINDOW_CLASS: PCWSTR = w!("tray_icon_app");
 const WM_TRAY_ICON: u32 = WM_APP + 4;
 const WM_TRAY_LEFT_CLICK: u32 = WM_APP + 5;
 const WM_TRAY_RIGHT_CLICK: u32 = WM_APP + 6;
+const WM_TRAY_LEFT_DOWN: u32 = WM_APP + 7;
 const OPEN: i32 = 1;
 const CLEAN: i32 = 2;
 const QUIT: i32 = 3;
@@ -42,6 +43,7 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static RESTORE_TRAY_ICON: AtomicBool = AtomicBool::new(false);
 
 pub enum TrayAction {
+    PreparePopover(RECT),
     TogglePopover(RECT),
     OpenPopover,
     SystemClean,
@@ -175,6 +177,7 @@ impl TrayController {
             return None;
         }
         match message.message {
+            WM_TRAY_LEFT_DOWN => self.rect().map(TrayAction::PreparePopover),
             WM_TRAY_LEFT_CLICK => self.rect().map(TrayAction::TogglePopover),
             WM_TRAY_RIGHT_CLICK => {
                 self.rect()?;
@@ -277,12 +280,13 @@ unsafe extern "system" fn tray_window_proc(
 ) -> LRESULT {
     if message == WM_TRAY_ICON && wparam == TRAY_ICON_ID as usize {
         let click = match lparam as u32 {
+            WM_LBUTTONDOWN => WM_TRAY_LEFT_DOWN,
             WM_LBUTTONUP => WM_TRAY_LEFT_CLICK,
             WM_RBUTTONUP => WM_TRAY_RIGHT_CLICK,
             _ => return 0,
         };
         let mut cursor = POINT::default();
-        if unsafe { GetCursorPos(&mut cursor) } != 0 {
+        if click != WM_TRAY_RIGHT_CLICK || unsafe { GetCursorPos(&mut cursor) } != 0 {
             unsafe { PostThreadMessageW(GetCurrentThreadId(), click, cursor.x as usize, cursor.y as isize) };
         }
         return 0;
