@@ -23,6 +23,8 @@ pub const PANEL_ARG: &str = "--panel";
 
 pub struct PanelProcess {
     child: Child,
+    runtime: RuntimeHandle,
+    session: u64,
     updates: Option<SyncSender<RuntimeSnapshot>>,
     exiting: Arc<AtomicBool>,
     sent_version: u64,
@@ -47,18 +49,20 @@ impl PanelProcess {
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()?;
+        let pid = child.id();
+        let session = runtime.attach_panel(pid);
         let (updates, pending) = mpsc::sync_channel(1);
         let exiting = Arc::new(AtomicBool::new(false));
         let (initial_version, initial_snapshot) = runtime.versioned_snapshot();
         let mut panel = Self {
             child,
+            runtime: runtime.clone(),
+            session,
             updates: Some(updates),
             exiting: exiting.clone(),
             sent_version: initial_version,
         };
-        let pid = panel.pid();
         unsafe { AllowSetForegroundWindow(pid) };
-        runtime.set_panel_pid(pid);
 
         let input = panel.child.stdin.take().ok_or_else(|| io::Error::other("panel stdin unavailable"))?;
         let output = panel.child.stdout.take().ok_or_else(|| io::Error::other("panel stdout unavailable"))?;
@@ -68,7 +72,7 @@ impl PanelProcess {
         let reader_runtime = runtime.clone();
         thread::Builder::new().name("memfree-panel-commands".into()).spawn(move || {
             for command in read_messages::<PanelCommand>(output).map_while(Result::ok) {
-                reader_runtime.send(command);
+                reader_runtime.send_panel(session, command);
             }
             exiting.store(true, Ordering::Release);
             if notify_thread != 0 {
@@ -118,6 +122,7 @@ impl Drop for PanelProcess {
         if matches!(self.child.try_wait(), Ok(None)) && self.child.kill().is_ok() {
             let _ = self.child.wait();
         }
+        self.runtime.clear_panel_pid(self.session);
     }
 }
 

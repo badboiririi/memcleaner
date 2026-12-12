@@ -15,7 +15,7 @@ mod update;
 use crate::config::{Language, data_dir, system_taskbar_is_dark, tr};
 use crate::model::{PressureLevel, format_bytes};
 use crate::panel_process::{PANEL_ARG, PanelProcess, panel_options};
-use crate::runtime::{PanelCommand, RuntimeHandle, RuntimeSnapshot};
+use crate::runtime::{RuntimeHandle, RuntimeSnapshot};
 use crate::tray::{SingleInstanceAcquire, SingleInstanceGuard, TrayAction, TrayController};
 use std::fs;
 use std::io;
@@ -204,7 +204,7 @@ fn run_tray(runtime: &RuntimeHandle, show_on_start: bool, update_token: Option<&
     let (mut last_version, mut snapshot) = runtime.versioned_snapshot();
     let mut taskbar_dark = system_taskbar_is_dark();
     let mut tray = TrayController::new(
-        snapshot.dashboard.system.physical_used_pct(),
+        snapshot.system.physical_used_pct(),
         taskbar_dark,
     )
     .map_err(|error| format!("tray_init_failed={error}"))?;
@@ -251,7 +251,7 @@ fn run_tray(runtime: &RuntimeHandle, show_on_start: bool, update_token: Option<&
         let mut check_theme = false;
 
         if message.hwnd == activation_window && message.message == WM_OPEN_PANEL {
-            reap_panel(&mut panel, runtime);
+            reap_panel(&mut panel);
             open_panel(&mut panel, runtime, tray.rect(), true, tray_thread);
             sync_state = true;
         } else if message.hwnd.is_null() && message.message == WM_TIMER && message.wParam == timer {
@@ -270,16 +270,15 @@ fn run_tray(runtime: &RuntimeHandle, show_on_start: bool, update_token: Option<&
         }
 
         if check_panel {
-            reap_panel(&mut panel, runtime);
+            reap_panel(&mut panel);
         }
 
         if let Some(action) = tray.action(&message) {
-            reap_panel(&mut panel, runtime);
+            reap_panel(&mut panel);
             match action {
                 TrayAction::TogglePopover(rect) => {
                     if let Some(open) = panel.as_mut().filter(|open| !open.is_closing()) {
                         open.close();
-                        runtime.set_panel_pid(0);
                     } else {
                         open_panel(
                             &mut panel,
@@ -294,8 +293,8 @@ fn run_tray(runtime: &RuntimeHandle, show_on_start: bool, update_token: Option<&
                     open_panel(&mut panel, runtime, tray.rect(), false, tray_thread);
                 }
                 TrayAction::SystemClean => {
+                    runtime.request_system_clean();
                     open_panel(&mut panel, runtime, tray.rect(), false, tray_thread);
-                    runtime.send(PanelCommand::SystemClean);
                 }
                 TrayAction::Quit => break 'messages Ok(()),
             }
@@ -338,7 +337,7 @@ fn run_tray(runtime: &RuntimeHandle, show_on_start: bool, update_token: Option<&
     result
 }
 
-fn reap_panel(panel: &mut Option<PanelProcess>, runtime: &RuntimeHandle) {
+fn reap_panel(panel: &mut Option<PanelProcess>) {
     let Some(open) = panel.as_mut() else {
         return;
     };
@@ -357,9 +356,6 @@ fn reap_panel(panel: &mut Option<PanelProcess>, runtime: &RuntimeHandle) {
     };
     if finished {
         *panel = None;
-        runtime.set_panel_pid(0);
-    } else if open.is_closing() {
-        runtime.set_panel_pid(0);
     }
 }
 
@@ -375,21 +371,19 @@ fn open_panel(
         return;
     }
     *panel = None;
-    runtime.set_panel_pid(0);
     match PanelProcess::start(runtime, anchor, standalone, tray_thread, WM_PANEL_EXITED) {
         Ok(open) => {
             *panel = Some(open);
         }
         Err(error) => {
-            runtime.set_panel_pid(0);
             write_startup_error(&format!("panel_open_failed={error}"));
         }
     }
 }
 
 fn update_tray(tray: &mut TrayController, snapshot: &RuntimeSnapshot, dark: bool) {
-    let system = &snapshot.dashboard.system;
-    let (pct, tooltip) = if snapshot.dashboard.system_sample_ok {
+    let system = &snapshot.system;
+    let (pct, tooltip) = if snapshot.system_sample_ok {
         let pct = system.physical_used_pct();
         let pressure = match system.pressure() {
             PressureLevel::Normal => tr("Normal", "正常"),

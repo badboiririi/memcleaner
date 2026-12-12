@@ -24,20 +24,28 @@ struct CachedMeta {
 
 pub struct WindowsMonitor {
     self_pid: u32,
+    protected_pid: u32,
     session: Option<u32>,
     windows_directory: Option<String>,
     meta_cache: HashMap<ProcessInstanceKey, CachedMeta>,
 }
 
 impl WindowsMonitor {
-    pub fn new() -> Self {
+    pub fn new(protected_pid: u32) -> Self {
         let self_pid = unsafe { GetCurrentProcessId() };
         Self {
             self_pid,
+            protected_pid,
             session: session_id(self_pid).filter(|session| *session != 0),
             windows_directory: windows_directory(),
             meta_cache: HashMap::new(),
         }
+    }
+
+    fn is_protected_pid(&self, pid: u32, extra_protected_pid: u32) -> bool {
+        pid == self.self_pid
+            || (self.protected_pid != 0 && pid == self.protected_pid)
+            || (extra_protected_pid != 0 && pid == extra_protected_pid)
     }
 
     fn query_process(&mut self, pid: u32) -> Option<ProcessSnapshot> {
@@ -77,7 +85,7 @@ impl WindowsMonitor {
     }
 
     fn can_end_cached(&self, query_handle: HANDLE, pid: u32, raw_path: Option<&str>) -> bool {
-        if pid == self.self_pid || self.session.is_none() || session_id(pid) != self.session {
+        if self.is_protected_pid(pid, 0) || self.session.is_none() || session_id(pid) != self.session {
             return false;
         }
         let (Some(directory), Some(path)) = (self.windows_directory.as_deref(), raw_path) else {
@@ -104,8 +112,15 @@ impl WindowsMonitor {
         true
     }
 
-    fn open_end_target(&self, key: ProcessInstanceKey) -> Result<HandleGuard, (&'static str, &'static str)> {
-        if key.pid == self.self_pid || self.session.is_none() || session_id(key.pid) != self.session {
+    fn open_end_target(
+        &self,
+        key: ProcessInstanceKey,
+        extra_protected_pid: u32,
+    ) -> Result<(HandleGuard, String), (&'static str, &'static str)> {
+        if self.is_protected_pid(key.pid, extra_protected_pid)
+            || self.session.is_none()
+            || session_id(key.pid) != self.session
+        {
             return Err(("This process cannot be ended", "此进程无法结束"));
         }
         let handle = unsafe {
@@ -125,9 +140,10 @@ impl WindowsMonitor {
         let Some(directory) = self.windows_directory.as_deref() else {
             return Err(("Cannot verify system process protection", "无法确认系统保护范围"));
         };
-        let Some(path) = query_full_image_path(target.0).map(|path| normalize_exe_path(&path)) else {
+        let Some(raw_path) = query_full_image_path(target.0) else {
             return Err(("Cannot identify the target process", "无法识别目标进程"));
         };
+        let path = normalize_exe_path(&raw_path);
         let mut critical = 0;
         if path.starts_with(directory)
             || unsafe { IsProcessCritical(target.0, &mut critical) } == 0
@@ -135,11 +151,15 @@ impl WindowsMonitor {
         {
             return Err(("This process is protected", "此进程受系统保护"));
         }
-        Ok(target)
+        Ok((target, raw_path))
     }
 
-    pub fn end_process(&self, key: ProcessInstanceKey) -> Result<(), (&'static str, &'static str)> {
-        let target = self.open_end_target(key)?;
+    pub fn end_process(
+        &self,
+        key: ProcessInstanceKey,
+        extra_protected_pid: u32,
+    ) -> Result<String, (&'static str, &'static str)> {
+        let (target, raw_path) = self.open_end_target(key, extra_protected_pid)?;
         if unsafe { WaitForSingleObject(target.0, 0) } == WAIT_OBJECT_0 {
             return Err(("Process already exited", "进程已经退出"));
         }
@@ -149,7 +169,7 @@ impl WindowsMonitor {
         if unsafe { WaitForSingleObject(target.0, 500) } != WAIT_OBJECT_0 {
             return Err(("Waiting for the process to exit", "已请求结束，仍在等待进程退出"));
         }
-        Ok(())
+        Ok(raw_path)
     }
 }
 

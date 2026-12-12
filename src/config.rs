@@ -35,12 +35,12 @@ pub enum Language {
 
 impl Language {
     pub fn current() -> Self {
-        if CHINESE_UI.load(Ordering::Relaxed) { Self::Chinese } else { Self::English }
+        if CHINESE_UI.load(Ordering::Acquire) { Self::Chinese } else { Self::English }
     }
 
     pub fn set_current(self) -> bool {
         let chinese = self == Self::Chinese;
-        CHINESE_UI.swap(chinese, Ordering::Relaxed) != chinese
+        CHINESE_UI.swap(chinese, Ordering::AcqRel) != chinese
     }
 
     pub fn reload() -> bool {
@@ -221,6 +221,10 @@ pub fn normalize_exe_path(raw: &str) -> String {
 }
 
 pub fn friendly_app_name_from_path(path: &str) -> String {
+    friendly_app_name_for_language(path, Language::current())
+}
+
+pub fn friendly_app_name_for_language(path: &str, language: Language) -> String {
     let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
     let stem = file
         .strip_suffix(".exe")
@@ -232,13 +236,13 @@ pub fn friendly_app_name_from_path(path: &str) -> String {
         "firefox" => "Firefox".to_string(),
         "cursor" => "Cursor".to_string(),
         "code" => "VS Code".to_string(),
-        "wechat" | "weixin" => tr("WeChat", "微信").to_string(),
+        "wechat" | "weixin" => language.choose("WeChat", "微信").to_string(),
         "vmmem" | "vmmemwsl" => "Docker / WSL".to_string(),
         "notion" => "Notion".to_string(),
         "slack" => "Slack".to_string(),
         "discord" => "Discord".to_string(),
-        "feishu" | "lark" => tr("Lark", "飞书").to_string(),
-        "dingtalk" => tr("DingTalk", "钉钉").to_string(),
+        "feishu" | "lark" => language.choose("Lark", "飞书").to_string(),
+        "dingtalk" => language.choose("DingTalk", "钉钉").to_string(),
         "explorer" => "Explorer".to_string(),
         _ => {
             let mut chars = stem.chars();

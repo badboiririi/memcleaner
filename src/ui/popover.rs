@@ -3,6 +3,7 @@ use super::paint::{self, ButtonFace};
 use super::row_actions::{
     ACTION_COLUMN, ROW_ACTION_ID, RowActions, forward_button_messages, whole_rows_height,
 };
+use super::sampler::{PROCESSES_READY, ProcessSampler};
 use super::settings::show_settings;
 use super::updates::{UPDATE_READY, Updates};
 use super::{confirm, scale, tr, window_dpi};
@@ -16,6 +17,7 @@ use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc::Sender};
+use std::thread::JoinHandle;
 use windows_sys::Win32::Foundation::{
     ERROR_SUCCESS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
     SetLastError, WPARAM,
@@ -93,6 +95,7 @@ pub(super) struct Popover {
     commands: Sender<PanelCommand>,
     snapshots: Arc<Mutex<Option<RuntimeSnapshot>>>,
     last_snapshot: RefCell<Option<RuntimeSnapshot>>,
+    sampler: ProcessSampler,
     hwnd: Cell<HWND>,
     controls: Cell<Option<Controls>>,
     rows: RefCell<Rows>,
@@ -113,8 +116,11 @@ pub(super) struct Popover {
     help_menu_open: Cell<bool>,
     updates: Updates,
     cleaning: Cell<bool>,
+    pending_manual_clean: Cell<Option<u64>>,
+    last_refresh_seq: Cell<u64>,
     clean_pin: Cell<CleanPin>,
     has_feedback: Cell<bool>,
+    process_sampled: Cell<bool>,
     process_sample_ok: Cell<bool>,
 }
 
@@ -124,10 +130,11 @@ impl Popover {
             commands,
             snapshots: Arc::new(Mutex::new(None)),
             last_snapshot: RefCell::new(None),
+            sampler: ProcessSampler::new(),
             hwnd: Cell::new(null_mut()),
             controls: Cell::new(None),
             rows: RefCell::new(Rows {
-                processes: Arc::new(Vec::new()),
+                processes: Vec::new(),
                 filtered: None,
             }),
             row_actions: RefCell::new(RowActions::default()),
@@ -147,8 +154,11 @@ impl Popover {
             help_menu_open: Cell::new(false),
             updates: Updates::default(),
             cleaning: Cell::new(false),
+            pending_manual_clean: Cell::new(None),
+            last_refresh_seq: Cell::new(0),
             clean_pin: Cell::new(CleanPin::Idle),
             has_feedback: Cell::new(false),
+            process_sampled: Cell::new(false),
             process_sample_ok: Cell::new(true),
         }
     }
@@ -192,6 +202,18 @@ impl Popover {
         self.snapshots.clone()
     }
 
+    pub(super) fn start_sampler(&self, tray_pid: u32) -> io::Result<()> {
+        self.sampler.start(self.hwnd(), tray_pid, self.cleaning.get())
+    }
+
+    pub(super) fn stop_sampler(&self) {
+        self.sampler.signal_shutdown();
+    }
+
+    pub(super) fn take_sampler_worker(&self) -> Option<JoinHandle<()>> {
+        self.sampler.take_worker()
+    }
+
     pub(super) fn create_controls(&self, instance: HINSTANCE) -> io::Result<()> {
         let controls = Controls::create(self.hwnd(), instance)?;
         if !forward_button_messages(controls.list, self.hwnd()) {
@@ -209,11 +231,10 @@ impl Popover {
 
     pub(super) fn apply_initial(&self, snapshot: &RuntimeSnapshot) {
         let Some(controls) = self.controls.get() else { return };
+        self.last_refresh_seq.set(snapshot.refresh_seq);
         self.apply_snapshot(controls, snapshot, false);
+        self.update_footer(controls, false);
         self.layout(controls, false);
-        if self.rows.borrow().len() != 0 {
-            self.update_actions(controls);
-        }
     }
 
     pub(super) fn handle_list_enter(&self, message: &MSG) -> bool {
@@ -245,22 +266,47 @@ impl Popover {
         self.apply_snapshot(controls, snapshot, true);
     }
 
+    fn refresh_processes(&self) {
+        let Some(controls) = self.controls.get() else { return };
+        let Some(sample) = self.sampler.take_pending() else { return };
+        let was_sampled = self.process_sampled.replace(true);
+        let was_ok = self.process_sample_ok.replace(sample.ok);
+        let unchanged = was_sampled && was_ok == sample.ok && self.rows.borrow().processes == sample.processes;
+        if !unchanged {
+            self.update_rows(controls, Some(sample.processes), false, true);
+        }
+    }
+
     fn apply_snapshot(&self, controls: Controls, snapshot: &RuntimeSnapshot, live: bool) {
-        let dashboard = &snapshot.dashboard;
-        let has_feedback = controls.set_snapshot_text(snapshot);
-        let percent = if dashboard.system_sample_ok { dashboard.system.physical_used_pct() } else { 0 };
+        let request_handled = self
+            .pending_manual_clean
+            .get()
+            .is_some_and(|since| snapshot.cleaning || snapshot.clean_attempt_seq > since);
+        if request_handled {
+            self.pending_manual_clean.set(None);
+        }
+        let busy = snapshot.cleaning || snapshot.clean_pending || self.pending_manual_clean.get().is_some();
+        let busy_changed = self.cleaning.replace(busy) != busy;
+        let refresh_changed = self.last_refresh_seq.replace(snapshot.refresh_seq) != snapshot.refresh_seq;
+
+        let has_feedback = controls.set_snapshot_text(snapshot, busy, busy_changed || !live);
+        let percent = if snapshot.system_sample_ok { snapshot.system.physical_used_pct() } else { 0 };
         if self.meter_percent.replace(percent) != percent && live {
             let meter = self.meter_bounds.get();
             unsafe { InvalidateRect(self.hwnd(), &meter, 0) };
         }
 
-        self.cleaning.set(snapshot.cleaning);
-        self.sync_clean_pin(snapshot);
-        unsafe {
-            if snapshot.cleaning && GetFocus() == controls.clean {
-                SetFocus(self.hwnd());
+        self.sync_clean_pin(snapshot, request_handled, refresh_changed);
+        if busy_changed || !live {
+            unsafe {
+                if busy && GetFocus() == controls.clean {
+                    SetFocus(self.hwnd());
+                }
+                EnableWindow(controls.clean, (!busy) as i32);
             }
-            EnableWindow(controls.clean, (!snapshot.cleaning) as i32);
+            if live {
+                self.request_actions();
+            }
         }
 
         if self.has_feedback.replace(has_feedback) != has_feedback {
@@ -277,13 +323,18 @@ impl Popover {
             }
         }
 
-        self.process_sample_ok.set(dashboard.process_sample_ok);
-        let new_processes = self.rows.borrow().processes != dashboard.processes;
-        if new_processes {
-            self.update_rows(controls, dashboard.processes.clone(), false, live);
-        } else {
-            self.update_footer(controls, live);
+        if live {
+            if busy {
+                if busy_changed {
+                    self.sampler.pause();
+                }
+            } else if busy_changed {
+                self.sampler.resume();
+            } else if refresh_changed {
+                self.sampler.request_refresh();
+            }
         }
+
         *self.last_snapshot.borrow_mut() = Some(snapshot.clone());
     }
 
@@ -345,16 +396,22 @@ impl Popover {
         }
     }
 
-    fn sync_clean_pin(&self, snapshot: &RuntimeSnapshot) {
+    fn sync_clean_pin(&self, snapshot: &RuntimeSnapshot, request_handled: bool, refresh_changed: bool) {
         if snapshot.manual_cleaning {
             self.pin_for_clean(CleanPin::Active);
             return;
         }
         match self.clean_pin.get() {
             CleanPin::Active => self.schedule_unpin(),
-            CleanPin::Requested if snapshot.cleaning
-                || snapshot.feedback.as_ref().is_some_and(|feedback| feedback.clean_launch_failed) => {
-                self.finish_unpin();
+            CleanPin::Requested if request_handled => {
+                if snapshot.cleaning
+                    || snapshot.feedback.as_ref().is_some_and(|feedback| feedback.clean_launch_failed)
+                    || !refresh_changed
+                {
+                    self.finish_unpin();
+                } else {
+                    self.schedule_unpin();
+                }
             }
             CleanPin::Idle | CleanPin::Requested | CleanPin::Settling => {}
         }
@@ -363,7 +420,7 @@ impl Popover {
     fn update_rows(
         &self,
         controls: Controls,
-        processes: Arc<Vec<ProcessSnapshot>>,
+        processes: Option<Vec<ProcessSnapshot>>,
         search_changed: bool,
         live: bool,
     ) {
@@ -377,7 +434,9 @@ impl Popover {
         };
         let (count, selected) = {
             let mut rows = self.rows.borrow_mut();
-            rows.processes = processes;
+            if let Some(processes) = processes {
+                rows.processes = processes;
+            }
             rows.filter(&query);
             let selected = selected.and_then(|key| {
                 (0..rows.len()).position(|index| rows.get(index).is_some_and(|p| p.key == key))
@@ -422,6 +481,8 @@ impl Popover {
         let count = rows.len();
         let mut status = if !self.process_sample_ok.get() {
             tr("Process data unavailable", "进程采集失败").to_owned()
+        } else if !self.process_sampled.get() {
+            tr("No process data yet", "暂无进程数据").to_owned()
         } else if rows.filtered.is_some() && count == 0 {
             tr("No matching processes", "未找到匹配的进程").to_owned()
         } else if rows.filtered.is_some() {
@@ -486,7 +547,7 @@ impl Popover {
                 MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
             )
         };
-        if answer == IDOK {
+        if answer == IDOK && !self.cleaning.get() {
             let _ = self.commands.send(PanelCommand::EndProcess(key));
         }
     }
@@ -513,8 +574,7 @@ impl Popover {
         if source == controls.search {
             match notification {
                 EN_CHANGE => {
-                    let processes = self.rows.borrow().processes.clone();
-                    self.update_rows(controls, processes, true, true);
+                    self.update_rows(controls, None, true, true);
                 }
                 EN_SETFOCUS | EN_KILLFOCUS => {
                     unsafe { InvalidateRect(self.hwnd(), &self.search_bounds.get(), 0) };
@@ -522,14 +582,22 @@ impl Popover {
                 _ => {}
             }
         } else if notification == BN_CLICKED {
-            if source == controls.clean && !self.cleaning.get() {
+            if source == controls.clean && !self.cleaning.get()
+                && self.commands.send(PanelCommand::SystemClean).is_ok()
+            {
+                let since = self.last_snapshot.borrow().as_ref().map_or(0, |snapshot| snapshot.clean_attempt_seq);
+                self.pending_manual_clean.set(Some(since));
+                self.cleaning.set(true);
                 self.pin_for_clean(CleanPin::Requested);
+                self.sampler.pause();
                 unsafe {
                     if GetFocus() == controls.clean {
                         SetFocus(self.hwnd());
                     }
+                    SetWindowTextW(controls.clean, tr(w!("Cleaning…"), w!("清理中…")));
+                    EnableWindow(controls.clean, 0);
                 }
-                let _ = self.commands.send(PanelCommand::SystemClean);
+                self.request_actions();
             } else if source == controls.clear {
                 unsafe {
                     SetFocus(controls.search);
@@ -915,6 +983,7 @@ pub(super) unsafe extern "system" fn window_proc(
     if message == WM_NCDESTROY {
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
         let panel = unsafe { Rc::from_raw(raw) };
+        panel.stop_sampler();
         panel.hwnd.set(null_mut());
         panel.controls.set(None);
         unsafe { PostQuitMessage(0) };
@@ -928,6 +997,7 @@ pub(super) unsafe extern "system" fn window_proc(
     if let Some(controls) = panel.controls.get() {
         match message {
             SNAPSHOT_READY => panel.refresh_pending(),
+            PROCESSES_READY => panel.refresh_processes(),
             UPDATE_READY => {
                 if let Some(release) = panel.updates.show_result(hwnd) {
                     let _ = panel.commands.send(PanelCommand::InstallUpdate(release));
@@ -936,10 +1006,11 @@ pub(super) unsafe extern "system" fn window_proc(
             LANGUAGE_CHANGED => {
                 controls.relabel();
                 if let Some(snapshot) = panel.last_snapshot.borrow().as_ref() {
-                    controls.set_snapshot_text(snapshot);
+                    controls.set_snapshot_text(snapshot, panel.cleaning.get(), true);
                 }
                 panel.update_footer(controls, true);
                 panel.layout(controls, true);
+                panel.sampler.invalidate_language();
             }
             UPDATE_ROW_ACTIONS => panel.update_actions(controls),
             TITLE_HOVER => {
@@ -1060,7 +1131,7 @@ unsafe extern "system" fn title_button_proc(
 }
 
 struct Rows {
-    processes: Arc<Vec<ProcessSnapshot>>,
+    processes: Vec<ProcessSnapshot>,
     filtered: Option<Vec<usize>>,
 }
 
@@ -1175,9 +1246,9 @@ impl Controls {
         })
     }
 
-    fn set_snapshot_text(self, snapshot: &RuntimeSnapshot) -> bool {
-        let system = &snapshot.dashboard.system;
-        let summary = if snapshot.dashboard.system_sample_ok {
+    fn set_snapshot_text(self, snapshot: &RuntimeSnapshot, cleaning: bool, update_clean_label: bool) -> bool {
+        let system = &snapshot.system;
+        let summary = if snapshot.system_sample_ok {
             let memory = tr("Memory", "内存");
             let used = tr("Used", "已用");
             format!("{memory} {}%\r\n{used} {} / {}", system.physical_used_pct(),
@@ -1186,12 +1257,14 @@ impl Controls {
             tr("Memory data unavailable", "内存采集不可用").to_owned()
         };
         set_text(self.summary, &summary);
-        let clean = if snapshot.cleaning {
-            tr(w!("Cleaning…"), w!("清理中…"))
-        } else {
-            tr(w!("Clean memory"), w!("系统清理"))
-        };
-        unsafe { SetWindowTextW(self.clean, clean) };
+        if update_clean_label {
+            let clean = if cleaning {
+                tr(w!("Cleaning…"), w!("清理中…"))
+            } else {
+                tr(w!("Clean memory"), w!("系统清理"))
+            };
+            unsafe { SetWindowTextW(self.clean, clean) };
+        }
         let feedback = snapshot.feedback.as_ref().map(Feedback::text).unwrap_or("");
         set_text(self.feedback, feedback);
         !feedback.is_empty()

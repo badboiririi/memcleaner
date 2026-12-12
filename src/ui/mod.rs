@@ -3,6 +3,7 @@ mod dialog;
 mod paint;
 mod popover;
 mod row_actions;
+mod sampler;
 mod settings;
 mod updates;
 
@@ -81,6 +82,10 @@ pub fn run_panel(standalone: bool, anchor: Option<RECT>) -> io::Result<()> {
         let initial = updates.next().transpose()?.ok_or_else(|| {
             io::Error::new(io::ErrorKind::UnexpectedEof, "panel initial snapshot unavailable")
         })?;
+        let tray_pid = initial.tray_pid;
+        if tray_pid == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "panel tray pid unavailable"));
+        }
         panel.apply_initial(&initial);
         drop(initial);
         let window = hwnd as usize;
@@ -100,12 +105,18 @@ pub fn run_panel(standalone: bool, anchor: Option<RECT>) -> io::Result<()> {
         command_writer = Some(thread::Builder::new().name("memfree-panel-sender".into()).spawn(move || {
             let _ = write_messages(io::stdout().lock(), outgoing);
         })?);
+        panel.start_sampler(tray_pid)?;
         panel_message_loop(&panel)
     })();
+    panel.stop_sampler();
     panel.close();
+    let sampler_worker = panel.take_sampler_worker();
     drop(panel);
     if let Some(command_writer) = command_writer {
         let _ = command_writer.join();
+    }
+    if let Some(sampler_worker) = sampler_worker {
+        let _ = sampler_worker.join();
     }
     result
 }

@@ -1,8 +1,7 @@
 use crate::cleaner::clean_system;
-use crate::config::{AutoCleanSettings, Language, tr};
+use crate::config::{AutoCleanSettings, Language, friendly_app_name_for_language, tr};
 use crate::model::{
-    DashboardSnapshot, ProcessInstanceKey, SystemCleanOutcome, SystemMemorySnapshot,
-    format_signed_bytes,
+    ProcessInstanceKey, SystemCleanOutcome, SystemMemorySnapshot, format_signed_bytes,
 };
 use crate::monitor::{WindowsMonitor, sample_system};
 use crate::update::{self, PreparedUpdate, Release};
@@ -15,7 +14,6 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
 
 const SYSTEM_INTERVAL: Duration = Duration::from_secs(4);
-const PROCESS_INTERVAL: Duration = Duration::from_secs(3);
 
 #[derive(Deserialize, Serialize)]
 pub enum PanelCommand {
@@ -27,8 +25,8 @@ pub enum PanelCommand {
 }
 
 enum WorkerCommand {
-    RefreshNow,
-    Panel(PanelCommand),
+    TraySystemClean(u64),
+    Panel(u64, PanelCommand),
     CleanFinished(SystemCleanOutcome, Option<i64>),
     UpdatePrepared(std::io::Result<PreparedUpdate>),
     UpdateStartFailed,
@@ -43,11 +41,16 @@ enum CleanRequest {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct RuntimeSnapshot {
-    pub dashboard: DashboardSnapshot,
+    pub tray_pid: u32,
+    pub system: SystemMemorySnapshot,
+    pub system_sample_ok: bool,
     pub cleaning: bool,
     pub manual_cleaning: bool,
     pub updating: bool,
     pub feedback: Option<Feedback>,
+    pub clean_pending: bool,
+    pub clean_attempt_seq: u64,
+    pub refresh_seq: u64,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -71,18 +74,27 @@ fn update_failed_feedback() -> Feedback {
     Feedback::new("The update did not finish. Try again from Help.", "更新未完成，请从「帮助」重试。")
 }
 
+struct SharedState {
+    snapshot: RuntimeSnapshot,
+    tray_clean_ack: u64,
+}
+
 struct SharedStore {
-    inner: Mutex<RuntimeSnapshot>,
+    inner: Mutex<SharedState>,
     update: Mutex<Option<PreparedUpdate>>,
     version: AtomicU64,
+    clean_requests: AtomicU64,
+    panel_pid: AtomicU32,
+    panel_session: AtomicU64,
     wakeup_thread: AtomicU32,
     wakeup_message: AtomicU32,
 }
 
 impl SharedStore {
-    fn publish(&self, state: &RuntimeSnapshot) {
-        if let Ok(mut snapshot) = self.inner.lock() {
-            *snapshot = state.clone();
+    fn publish(&self, state: &RuntimeSnapshot, tray_clean_ack: u64) {
+        if let Ok(mut shared) = self.inner.lock() {
+            shared.snapshot = state.clone();
+            shared.tray_clean_ack = tray_clean_ack;
             self.version.fetch_add(1, Ordering::Release);
         }
         let thread_id = self.wakeup_thread.load(Ordering::Acquire);
@@ -97,7 +109,6 @@ impl SharedStore {
 pub struct RuntimeHandle {
     shared: Arc<SharedStore>,
     cmd_tx: Sender<WorkerCommand>,
-    panel_pid: Arc<AtomicU32>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -107,16 +118,27 @@ impl RuntimeHandle {
     }
 
     pub fn versioned_snapshot(&self) -> (u64, RuntimeSnapshot) {
-        self.shared
+        let (version, mut snapshot, tray_clean_ack) = self
+            .shared
             .inner
             .lock()
-            .map(|guard| (self.shared.version.load(Ordering::Acquire), guard.clone()))
-            .unwrap_or_else(|poisoned| {
+            .map(|guard| {
                 (
                     self.shared.version.load(Ordering::Acquire),
-                    poisoned.into_inner().clone(),
+                    guard.snapshot.clone(),
+                    guard.tray_clean_ack,
                 )
             })
+            .unwrap_or_else(|poisoned| {
+                let guard = poisoned.into_inner();
+                (
+                    self.shared.version.load(Ordering::Acquire),
+                    guard.snapshot.clone(),
+                    guard.tray_clean_ack,
+                )
+            });
+        snapshot.clean_pending = tray_clean_ack < self.shared.clean_requests.load(Ordering::Acquire);
+        (version, snapshot)
     }
 
     pub fn set_wakeup(&self, thread_id: u32, message: u32) {
@@ -124,14 +146,30 @@ impl RuntimeHandle {
         self.shared.wakeup_thread.store(thread_id, Ordering::Release);
     }
 
-    pub fn send(&self, command: PanelCommand) {
-        let _ = self.cmd_tx.send(WorkerCommand::Panel(command));
+    pub fn request_system_clean(&self) {
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let request = self.shared.clean_requests.fetch_add(1, Ordering::AcqRel) + 1;
+        if self.cmd_tx.send(WorkerCommand::TraySystemClean(request)).is_err() {
+            self.shared.clean_requests.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
-    pub fn set_panel_pid(&self, pid: u32) {
-        self.panel_pid.store(pid, Ordering::Relaxed);
-        if pid != 0 {
-            let _ = self.cmd_tx.send(WorkerCommand::RefreshNow);
+    pub fn send_panel(&self, session: u64, command: PanelCommand) {
+        if self.shared.panel_session.load(Ordering::Acquire) == session {
+            let _ = self.cmd_tx.send(WorkerCommand::Panel(session, command));
+        }
+    }
+
+    pub fn attach_panel(&self, pid: u32) -> u64 {
+        self.shared.panel_pid.store(pid, Ordering::Release);
+        self.shared.panel_session.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn clear_panel_pid(&self, session: u64) {
+        if self.shared.panel_session.load(Ordering::Acquire) == session {
+            self.shared.panel_pid.store(0, Ordering::Release);
         }
     }
 
@@ -155,47 +193,48 @@ impl RuntimeHandle {
 pub fn spawn_runtime() -> RuntimeHandle {
     let system = sample_system();
     let state = RuntimeSnapshot {
-        dashboard: DashboardSnapshot {
-            system_sample_ok: system.is_some(),
-            system: system.unwrap_or_else(empty_system_snapshot),
-            processes: Arc::new(Vec::new()),
-            process_sample_ok: true,
-        },
+        tray_pid: std::process::id(),
+        system_sample_ok: system.is_some(),
+        system: system.unwrap_or_else(empty_system_snapshot),
         cleaning: false,
         manual_cleaning: false,
         updating: false,
         feedback: None,
+        clean_pending: false,
+        clean_attempt_seq: 0,
+        refresh_seq: 0,
     };
     let shared = Arc::new(SharedStore {
-        inner: Mutex::new(state.clone()),
+        inner: Mutex::new(SharedState { snapshot: state.clone(), tray_clean_ack: 0 }),
         update: Mutex::new(None),
         version: AtomicU64::new(1),
+        clean_requests: AtomicU64::new(0),
+        panel_pid: AtomicU32::new(0),
+        panel_session: AtomicU64::new(0),
         wakeup_thread: AtomicU32::new(0),
         wakeup_message: AtomicU32::new(0),
     });
     let (cmd_tx, cmd_rx) = mpsc::channel();
-    let panel_pid = Arc::new(AtomicU32::new(0));
     let stopped = Arc::new(AtomicBool::new(false));
 
     let worker_shared = shared.clone();
     let worker_cmd_tx = cmd_tx.clone();
-    let worker_panel_pid = panel_pid.clone();
     let worker_stopped = stopped.clone();
     if thread::Builder::new()
         .name("memfree-monitor".to_string())
         .spawn(move || {
-            monitor_loop(state, &worker_shared, worker_cmd_tx, cmd_rx, &worker_panel_pid);
+            monitor_loop(state, &worker_shared, worker_cmd_tx, cmd_rx);
             worker_stopped.store(true, Ordering::Release);
         })
         .is_err()
     {
-        if let Ok(mut state) = shared.inner.lock() {
-            state.feedback = Some(Feedback::new("Memory monitor failed to start", "内存监控启动失败"));
+        if let Ok(mut shared) = shared.inner.lock() {
+            shared.snapshot.feedback = Some(Feedback::new("Memory monitor failed to start", "内存监控启动失败"));
         }
         stopped.store(true, Ordering::Release);
     }
 
-    RuntimeHandle { shared, cmd_tx, panel_pid, stopped }
+    RuntimeHandle { shared, cmd_tx, stopped }
 }
 
 fn monitor_loop(
@@ -203,11 +242,10 @@ fn monitor_loop(
     shared: &SharedStore,
     cmd_tx: Sender<WorkerCommand>,
     cmd_rx: Receiver<WorkerCommand>,
-    panel_pid: &AtomicU32,
 ) {
-    let mut monitor = WindowsMonitor::new();
+    let monitor = WindowsMonitor::new(0);
+    let mut tray_clean_ack = 0u64;
     let mut last_system = Instant::now();
-    let mut last_processes = Instant::now();
     let mut auto_settings = AutoCleanSettings::load();
     let mut next_auto_check = Instant::now() + auto_settings.interval();
     let mut prepared_update = None;
@@ -217,42 +255,78 @@ fn monitor_loop(
         let mut changed = false;
         let mut refresh = false;
         let mut clean_request = None;
-        let system_wait = SYSTEM_INTERVAL.saturating_sub(last_system.elapsed());
-        let timeout = if !state.cleaning && panel_pid.load(Ordering::Relaxed) != 0 {
-            system_wait.min(PROCESS_INTERVAL.saturating_sub(last_processes.elapsed()))
-        } else {
-            system_wait
-        };
+        let timeout = SYSTEM_INTERVAL.saturating_sub(last_system.elapsed());
         match cmd_rx.recv_timeout(timeout) {
             Ok(WorkerCommand::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Ok(WorkerCommand::RefreshNow) => refresh = true,
-            Ok(WorkerCommand::Panel(PanelCommand::DismissFeedback)) => {
-                changed = state.feedback.take().is_some();
-            }
-            Ok(WorkerCommand::Panel(PanelCommand::ReloadSettings)) => {
-                crate::telemetry::report();
-                let settings = AutoCleanSettings::load();
-                if settings != auto_settings {
-                    auto_settings = settings;
-                    next_auto_check = Instant::now() + settings.interval();
+            Ok(WorkerCommand::TraySystemClean(request_id)) => {
+                tray_clean_ack = tray_clean_ack.max(request_id);
+                state.clean_attempt_seq += 1;
+                if !state.cleaning && !state.updating {
+                    clean_request = Some(CleanRequest::Manual);
                 }
-                if Language::reload() {
-                    monitor.clear_process_cache();
-                    refresh = true;
-                }
-            }
-            Ok(WorkerCommand::Panel(PanelCommand::InstallUpdate(release))) if !state.updating => {
-                let update_tx = cmd_tx.clone();
-                state.updating = thread::Builder::new().name("memcleaner-update".into()).spawn(move || {
-                    let _ = update_tx.send(WorkerCommand::UpdatePrepared(update::prepare(release)));
-                }).is_ok();
-                state.feedback = Some(if state.updating {
-                    Feedback::new("Downloading update…", "正在下载更新…")
-                } else {
-                    update_failed_feedback()
-                });
                 changed = true;
+            }
+            Ok(WorkerCommand::Panel(session, command)) => {
+                if session == shared.panel_session.load(Ordering::Acquire) {
+                    match command {
+                        PanelCommand::DismissFeedback => {
+                            changed = state.feedback.take().is_some();
+                        }
+                        PanelCommand::ReloadSettings => {
+                            crate::telemetry::report();
+                            let settings = AutoCleanSettings::load();
+                            if settings != auto_settings {
+                                auto_settings = settings;
+                                next_auto_check = Instant::now() + settings.interval();
+                            }
+                            if Language::reload() {
+                                changed = true;
+                            }
+                        }
+                        PanelCommand::InstallUpdate(release) if !state.updating => {
+                            let update_tx = cmd_tx.clone();
+                            state.updating = thread::Builder::new().name("memcleaner-update".into()).spawn(move || {
+                                let _ = update_tx.send(WorkerCommand::UpdatePrepared(update::prepare(release)));
+                            }).is_ok();
+                            state.feedback = Some(if state.updating {
+                                Feedback::new("Downloading update…", "正在下载更新…")
+                            } else {
+                                update_failed_feedback()
+                            });
+                            changed = true;
+                        }
+                        PanelCommand::SystemClean => {
+                            state.clean_attempt_seq += 1;
+                            if !state.cleaning && !state.updating {
+                                clean_request = Some(CleanRequest::Manual);
+                            } else {
+                                changed = true;
+                            }
+                        }
+                        PanelCommand::EndProcess(key) if !state.cleaning => {
+                            let protected_pid = shared.panel_pid.load(Ordering::Acquire);
+                            state.feedback = Some(match monitor.end_process(key, protected_pid) {
+                                Ok(raw_path) => Feedback::new(
+                                    format!(
+                                        "Ended {} (PID {})",
+                                        friendly_app_name_for_language(&raw_path, Language::English),
+                                        key.pid
+                                    ),
+                                    format!(
+                                        "已结束 {}（PID {}）",
+                                        friendly_app_name_for_language(&raw_path, Language::Chinese),
+                                        key.pid
+                                    ),
+                                ),
+                                Err((english, chinese)) => Feedback::new(english, chinese),
+                            });
+                            state.refresh_seq += 1;
+                            refresh = true;
+                        }
+                        PanelCommand::EndProcess(_) | PanelCommand::InstallUpdate(_) => {}
+                    }
+                }
             }
             Ok(WorkerCommand::UpdatePrepared(Ok(update))) => {
                 prepared_update = Some(update);
@@ -266,33 +340,14 @@ fn monitor_loop(
                 state.feedback = Some(update_failed_feedback());
                 changed = true;
             }
-            Ok(WorkerCommand::Panel(PanelCommand::SystemClean)) if !state.cleaning && !state.updating => {
-                clean_request = Some(CleanRequest::Manual);
-            }
             Ok(WorkerCommand::CleanFinished(outcome, available_change)) => {
                 state.feedback = Some(clean_feedback(outcome, available_change, !state.manual_cleaning));
                 state.cleaning = false;
                 state.manual_cleaning = false;
+                state.refresh_seq += 1;
                 next_auto_check = Instant::now() + auto_settings.interval();
-                shared.publish(&state);
                 refresh = true;
             }
-            Ok(WorkerCommand::Panel(PanelCommand::EndProcess(key)))
-                if !state.cleaning && key.pid != panel_pid.load(Ordering::Relaxed) =>
-            {
-                let name = state.dashboard.processes.iter()
-                    .find(|process| process.key == key)
-                    .map(|process| process.name.as_ref());
-                state.feedback = Some(match monitor.end_process(key) {
-                    Ok(()) => Feedback::new(
-                        format!("Ended {} (PID {})", name.unwrap_or("selected process"), key.pid),
-                        format!("已结束 {}（PID {}）", name.unwrap_or("所选进程"), key.pid),
-                    ),
-                    Err((english, chinese)) => Feedback::new(english, chinese),
-                });
-                refresh = true;
-            }
-            Ok(WorkerCommand::Panel(PanelCommand::SystemClean | PanelCommand::EndProcess(_) | PanelCommand::InstallUpdate(_))) => {}
         }
 
         if !state.cleaning && let Some(update) = prepared_update.take() {
@@ -307,9 +362,9 @@ fn monitor_loop(
         }
 
         if refresh || last_system.elapsed() >= SYSTEM_INTERVAL {
-            state.dashboard.system_sample_ok = match sample_system() {
+            state.system_sample_ok = match sample_system() {
                 Some(system) => {
-                    state.dashboard.system = system;
+                    state.system = system;
                     true
                 }
                 None => false,
@@ -319,8 +374,8 @@ fn monitor_loop(
                 && clean_request.is_none() && last_system >= next_auto_check
             {
                 next_auto_check = last_system + auto_settings.interval();
-                if state.dashboard.system_sample_ok
-                    && u32::from(state.dashboard.system.physical_used_pct()) >= auto_settings.threshold
+                if state.system_sample_ok
+                    && u32::from(state.system.physical_used_pct()) >= auto_settings.threshold
                 {
                     clean_request = Some(CleanRequest::Automatic);
                 }
@@ -344,27 +399,8 @@ fn monitor_loop(
             changed = true;
         }
 
-        let open_panel_pid = panel_pid.load(Ordering::Relaxed);
-        if !state.cleaning && open_panel_pid != 0 && (refresh || last_processes.elapsed() >= PROCESS_INTERVAL) {
-            match monitor.sample_processes() {
-                Ok(mut processes) => {
-                    if let Some(panel) = processes.iter_mut().find(|process| process.key.pid == open_panel_pid) {
-                        panel.can_end = false;
-                    }
-                    state.dashboard.processes = Arc::new(processes);
-                    state.dashboard.process_sample_ok = true;
-                }
-                Err(_) => {
-                    state.dashboard.processes = Arc::new(Vec::new());
-                    state.dashboard.process_sample_ok = false;
-                }
-            }
-            last_processes = Instant::now();
-            changed = true;
-        }
-
         if changed {
-            shared.publish(&state);
+            shared.publish(&state, tray_clean_ack);
         }
     }
 }
